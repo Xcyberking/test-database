@@ -18,7 +18,7 @@ logger = logging.getLogger("test-database-api")
 
 BUCKET_URI = os.getenv(
     "HF_BUCKET_URI",
-    "hf://buckets/Anandsinghsarkar/xIndaindbapi",
+    "hf://buckets/Anandsinghsarkar/Indaindb",
 )
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "300"))
 MAX_WORKERS = int(os.getenv("BUCKET_READ_WORKERS", "12"))
@@ -32,7 +32,7 @@ _refresh_lock = asyncio.Lock()
 
 
 def _is_synthetic_record(row: dict[str, str]) -> bool:
-    """Allow only the clearly-marked synthetic test rows in this public API."""
+    """Only index clearly marked synthetic test records."""
     name = (row.get("name") or "").strip()
     email = (row.get("email") or "").strip().lower()
     phone = (row.get("phone") or "").strip()
@@ -64,12 +64,11 @@ def _load_bucket_index() -> tuple[dict[str, list[dict[str, str]]], int, int]:
 
     def read_part(path: str) -> tuple[str, list[dict[str, str]]]:
         rows: list[dict[str, str]] = []
-        # Buckets contain CSV sidecars (not binary Parquet files).
+        # These are CSV sidecar files, despite the .parquet.csv suffix.
         with fs.open(path, "rb") as raw:
-            text = io.TextIOWrapper(raw, encoding="utf-8", newline="")
-            for row in csv.DictReader(text):
+            stream = io.TextIOWrapper(raw, encoding="utf-8", newline="")
+            for row in csv.DictReader(stream):
                 if _is_synthetic_record(row):
-                    # Keep the source part so every matching part is visible.
                     row["source_part"] = path.rsplit("/", 1)[-1]
                     rows.append(row)
         return path, rows
@@ -78,25 +77,20 @@ def _load_bucket_index() -> tuple[dict[str, list[dict[str, str]]], int, int]:
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         for _path, rows in pool.map(read_part, csv_paths):
             for row in rows:
-                number = row["phone"].strip()
-                index.setdefault(number, []).append(row)
+                index.setdefault(row["phone"].strip(), []).append(row)
 
-    record_count = sum(len(rows) for rows in index.values())
-    return index, len(csv_paths), record_count
+    return index, len(csv_paths), sum(len(rows) for rows in index.values())
 
 
 async def refresh_index(force: bool = False) -> None:
     global _index, _parts_loaded, _records_indexed, _last_refresh, _last_refresh_iso
 
-    now = time.monotonic()
-    if not force and _index and now - _last_refresh < CACHE_TTL_SECONDS:
+    if not force and _index and time.monotonic() - _last_refresh < CACHE_TTL_SECONDS:
         return
 
     async with _refresh_lock:
-        now = time.monotonic()
-        if not force and _index and now - _last_refresh < CACHE_TTL_SECONDS:
+        if not force and _index and time.monotonic() - _last_refresh < CACHE_TTL_SECONDS:
             return
-
         new_index, parts, records = await run_in_threadpool(_load_bucket_index)
         _index = new_index
         _parts_loaded = parts
@@ -115,10 +109,10 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Test Database API",
     description=(
-        "Fast number lookup over explicitly synthetic records in a public "
-        "Hugging Face bucket. Only Dummy User / example.invalid rows are indexed."
+        "Fast lookup over explicitly synthetic records in a public Hugging Face "
+        "bucket. Only Dummy User / example.invalid rows are indexed."
     ),
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
 )
 
@@ -169,16 +163,15 @@ async def search_number(
         description="Synthetic test phone number, e.g. 0000000001",
     )
 ) -> dict[str, Any]:
-    # Re-check the bucket listing periodically so newly added parts are picked up.
     try:
         await refresh_index()
-    except Exception:
+    except Exception as exc:
         logger.exception("Bucket refresh failed")
         if not _index:
             raise HTTPException(
                 status_code=503,
                 detail="The public test bucket is temporarily unavailable.",
-            )
+            ) from exc
 
     matches = _index.get(number, [])
     return {
