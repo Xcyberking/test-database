@@ -10,7 +10,7 @@ services:
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: HF_BUCKET_URI
-        value: hf://buckets/Anandsinghsarkar/xIndaindbapi
+        value: hf://buckets/Anandsinghsarkar/Indaindb
       - key: CACHE_TTL_SECONDS
         value: "300"
       - key: BUCKET_READ_WORKERS
