@@ -1,14 +1,11 @@
 import asyncio
-import csv
-import io
 import logging
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 
+import pyarrow.parquet as pq
 from fastapi import FastAPI, HTTPException, Query
 from huggingface_hub import HfFileSystem
 from starlette.concurrency import run_in_threadpool
@@ -18,124 +15,114 @@ logger = logging.getLogger("test-database-api")
 
 BUCKET_URI = os.getenv("HF_BUCKET_URI", "hf://buckets/Anandsinghsarkar/Indaindb")
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "300"))
-MAX_WORKERS = int(os.getenv("BUCKET_READ_WORKERS", "12"))
+BATCH_SIZE = int(os.getenv("PARQUET_BATCH_SIZE", "8192"))
+MAX_RESULTS = int(os.getenv("MAX_RESULTS", "100"))
+REQUIRED_COLUMNS = [
+    "id", "name", "phone", "email", "city", "state", "pincode", "record_type"
+]
 
-_index: dict[str, list[dict[str, str]]] = {}
-_parts_loaded = 0
-_records_indexed = 0
-_last_refresh = 0.0
-_last_refresh_iso: str | None = None
-_refresh_error: str | None = None
-_refresh_lock = asyncio.Lock()
+# Cache only queried synthetic test numbers; never load the entire bucket into RAM.
+_query_cache: dict[str, tuple[float, list[dict[str, Any]], int]] = {}
+_last_scan_iso: str | None = None
+_last_error: str | None = None
+_scan_lock = asyncio.Lock()
 
 
-def _is_synthetic_record(row: dict[str, str]) -> bool:
-    """Only index explicitly marked synthetic test rows."""
-    name = (row.get("name") or "").strip()
-    email = (row.get("email") or "").strip().lower()
-    phone = (row.get("phone") or "").strip()
+def _text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _is_synthetic(row: dict[str, Any]) -> bool:
+    """Strict allow-list: only clearly labelled synthetic test records."""
+    name = _text(row.get("name"))
+    email = _text(row.get("email")).lower()
+    phone = _text(row.get("phone"))
+    record_type = _text(row.get("record_type")).lower()
     return (
         name.startswith("Dummy User ")
         and email.endswith("@example.invalid")
         and phone.isdigit()
         and phone.startswith("000")
+        and record_type in {"dummy", "test", "synthetic"}
     )
 
 
-def _load_bucket_index() -> tuple[dict[str, list[dict[str, str]]], int, int]:
-    fs = HfFileSystem(token=False)
+def _list_parquet_files(fs: HfFileSystem) -> list[str]:
     entries = fs.ls(BUCKET_URI, detail=True)
-
-    csv_paths: list[str] = []
+    paths: list[str] = []
     for entry in entries:
         if isinstance(entry, dict):
             path = str(entry.get("name") or entry.get("path") or "")
             kind = entry.get("type", "file")
         else:
             path, kind = str(entry), "file"
-        # Deliberately do not parse binary Parquet, SQLite, or arbitrary files.
-        if kind == "file" and path.endswith(".parquet.csv"):
-            csv_paths.append(path)
-
-    if not csv_paths:
-        raise RuntimeError(
-            "No supported synthetic CSV parts found. "
-            "Only explicitly synthetic *.parquet.csv files can be indexed."
-        )
-
-    def read_part(path: str) -> tuple[str, list[dict[str, str]]]:
-        rows: list[dict[str, str]] = []
-        with fs.open(path, "rb") as raw:
-            stream = io.TextIOWrapper(raw, encoding="utf-8", newline="")
-            for row in csv.DictReader(stream):
-                if _is_synthetic_record(row):
-                    row["source_part"] = path.rsplit("/", 1)[-1]
-                    rows.append(row)
-        return path, rows
-
-    index: dict[str, list[dict[str, str]]] = {}
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        for _path, rows in pool.map(read_part, csv_paths):
-            for row in rows:
-                index.setdefault(row["phone"].strip(), []).append(row)
-
-    return index, len(csv_paths), sum(len(rows) for rows in index.values())
+        if kind == "file" and path.lower().endswith(".parquet"):
+            paths.append(path)
+    return sorted(set(paths))
 
 
-async def refresh_index(force: bool = False) -> None:
-    global _index, _parts_loaded, _records_indexed
-    global _last_refresh, _last_refresh_iso, _refresh_error
+def _scan_for_number(number: str) -> tuple[list[dict[str, Any]], int]:
+    fs = HfFileSystem(token=False)
+    parquet_paths = _list_parquet_files(fs)
+    if not parquet_paths:
+        raise RuntimeError("No Parquet files found in the configured bucket.")
 
-    if not force and _index and time.monotonic() - _last_refresh < CACHE_TTL_SECONDS:
-        return
+    matches: list[dict[str, Any]] = []
+    scanned_parts = 0
 
-    async with _refresh_lock:
-        if not force and _index and time.monotonic() - _last_refresh < CACHE_TTL_SECONDS:
-            return
+    for path in parquet_paths:
         try:
-            new_index, parts, records = await run_in_threadpool(_load_bucket_index)
-            _index = new_index
-            _parts_loaded = parts
-            _records_indexed = records
-            _last_refresh = time.monotonic()
-            _last_refresh_iso = datetime.now(timezone.utc).isoformat()
-            _refresh_error = None
-            logger.info("Indexed %s synthetic rows from %s CSV parts", records, parts)
-        except Exception as exc:
-            _refresh_error = str(exc)
-            logger.error("Synthetic bucket index unavailable: %s", exc)
-            raise
+            with fs.open(path, "rb") as source:
+                parquet_file = pq.ParquetFile(source)
+                available = set(parquet_file.schema_arrow.names)
+                if not set(REQUIRED_COLUMNS).issubset(available):
+                    logger.info("Skipping Parquet file with a different schema: %s", path)
+                    continue
+
+                scanned_parts += 1
+                # Bounded batches: do not load a whole multi-GB part or bucket.
+                for batch in parquet_file.iter_batches(
+                    batch_size=BATCH_SIZE,
+                    columns=REQUIRED_COLUMNS,
+                    use_threads=False,
+                ):
+                    rows = batch.to_pylist()
+                    for row in rows:
+                        if _text(row.get("phone")) == number and _is_synthetic(row):
+                            row["source_part"] = path.rsplit("/", 1)[-1]
+                            if len(matches) < MAX_RESULTS:
+                                matches.append(row)
+        except Exception:
+            logger.exception("Could not read Parquet part: %s", path)
+            # Continue so one malformed or unrelated part does not hide others.
+            continue
+
+    return matches, scanned_parts
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # Keep the web service available even if the bucket has no supported
-    # synthetic CSV export. Lookup endpoints remain disabled until one exists.
-    try:
-        await refresh_index(force=True)
-    except Exception:
-        logger.warning("Starting API without a searchable synthetic CSV index.")
-    yield
+def _cache_is_fresh(entry: tuple[float, list[dict[str, Any]], int]) -> bool:
+    return time.monotonic() - entry[0] < CACHE_TTL_SECONDS
 
 
 app = FastAPI(
-    title="Test Database API",
+    title="Synthetic Parquet Test API",
     description=(
-        "Lookup service restricted to explicitly synthetic CSV records. "
-        "Binary Parquet and database files are not parsed."
+        "Searches only explicitly labelled synthetic test rows in Parquet files. "
+        "Real-person records are not returned."
     ),
-    version="1.2.0",
-    lifespan=lifespan,
+    version="2.0.0",
 )
 
 
 @app.get("/")
 async def home() -> dict[str, Any]:
     return {
-        "name": "Test Database API",
+        "name": "Synthetic Parquet Test API",
         "status": "online",
-        "database": "Hugging Face synthetic test bucket",
-        "lookup": "/api/search?number=0000000001",
+        "bucket": BUCKET_URI,
+        "search": "/api/search?number=0000000001",
         "health": "/health",
         "docs": "/docs",
     }
@@ -144,28 +131,30 @@ async def home() -> dict[str, Any]:
 @app.get("/health")
 async def health() -> dict[str, Any]:
     return {
-        "status": "ok" if _index else "needs_synthetic_csv",
-        "parts_loaded": _parts_loaded,
-        "synthetic_records_indexed": _records_indexed,
-        "last_refresh": _last_refresh_iso,
+        "status": "ok",
+        "format": "parquet",
+        "cached_test_numbers": len(_query_cache),
+        "last_scan": _last_scan_iso,
     }
 
 
 @app.get("/api/status")
-async def api_status() -> dict[str, Any]:
+async def status() -> dict[str, Any]:
+    fs = HfFileSystem(token=False)
     try:
-        await refresh_index()
-    except Exception:
-        pass
+        files = _list_parquet_files(fs)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Could not list the configured bucket.") from exc
     return {
-        "success": bool(_index),
+        "success": True,
         "bucket": BUCKET_URI,
-        "parts_loaded": _parts_loaded,
-        "synthetic_records_indexed": _records_indexed,
-        "unique_numbers": len(_index),
+        "parquet_parts_found": len(files),
+        "cached_test_numbers": len(_query_cache),
         "cache_ttl_seconds": CACHE_TTL_SECONDS,
-        "last_refresh": _last_refresh_iso,
-        "message": _refresh_error,
+        "batch_size": BATCH_SIZE,
+        "max_results_per_query": MAX_RESULTS,
+        "last_scan": _last_scan_iso,
+        "message": _last_error,
     }
 
 
@@ -176,42 +165,50 @@ async def search_number(
         min_length=10,
         max_length=10,
         pattern=r"^000[0-9]{7}$",
-        description="Synthetic test number, e.g. 0000000001",
+        description="Synthetic test number only, e.g. 0000000001",
     )
 ) -> dict[str, Any]:
-    try:
-        await refresh_index()
-    except Exception as exc:
-        if not _index:
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Search is disabled: the bucket must contain explicitly "
-                    "synthetic *.parquet.csv files."
-                ),
-            ) from exc
+    global _last_scan_iso, _last_error
 
-    matches = _index.get(number, [])
+    cached = _query_cache.get(number)
+    if cached and _cache_is_fresh(cached):
+        results, parts = cached[1], cached[2]
+    else:
+        async with _scan_lock:
+            cached = _query_cache.get(number)
+            if cached and _cache_is_fresh(cached):
+                results, parts = cached[1], cached[2]
+            else:
+                try:
+                    results, parts = await run_in_threadpool(_scan_for_number, number)
+                    _query_cache[number] = (time.monotonic(), results, parts)
+                    _last_scan_iso = datetime.now(timezone.utc).isoformat()
+                    _last_error = None
+                except Exception as exc:
+                    _last_error = str(exc)
+                    logger.exception("Parquet search failed")
+                    raise HTTPException(
+                        status_code=503,
+                        detail="Parquet search is temporarily unavailable. Check bucket access and file format.",
+                    ) from exc
+
     return {
         "success": True,
-        "found": bool(matches),
+        "found": bool(results),
         "number": number,
-        "total_matches": len(matches),
-        "parts_searched": _parts_loaded,
-        "results": matches,
+        "total_matches_returned": len(results),
+        "result_limit": MAX_RESULTS,
+        "parts_scanned": parts,
+        "results": results,
         "database": "synthetic-test-data-only",
+        "note": "Only rows matching the strict dummy/test markers are returned.",
     }
 
 
 @app.post("/api/reload")
-async def reload_bucket() -> dict[str, Any]:
-    try:
-        await refresh_index(force=True)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return {
-        "success": True,
-        "parts_loaded": _parts_loaded,
-        "synthetic_records_indexed": _records_indexed,
-        "last_refresh": _last_refresh_iso,
-    }
+async def reload_cache() -> dict[str, Any]:
+    _query_cache.clear()
+    global _last_scan_iso, _last_error
+    _last_scan_iso = None
+    _last_error = None
+    return {"success": True, "message": "Search cache cleared. Next lookup will scan the Parquet parts."}
