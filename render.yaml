@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: test-database-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: HF_BUCKET_URI
+        value: hf://buckets/Anandsinghsarkar/xIndaindbapi
+      - key: CACHE_TTL_SECONDS
+        value: "300"
+      - key: BUCKET_READ_WORKERS
+        value: "12"
