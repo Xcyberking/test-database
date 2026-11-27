@@ -16,10 +16,7 @@ from starlette.concurrency import run_in_threadpool
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
 logger = logging.getLogger("test-database-api")
 
-BUCKET_URI = os.getenv(
-    "HF_BUCKET_URI",
-    "hf://buckets/Anandsinghsarkar/Indaindb",
-)
+BUCKET_URI = os.getenv("HF_BUCKET_URI", "hf://buckets/Anandsinghsarkar/Indaindb")
 CACHE_TTL_SECONDS = int(os.getenv("CACHE_TTL_SECONDS", "300"))
 MAX_WORKERS = int(os.getenv("BUCKET_READ_WORKERS", "12"))
 
@@ -28,11 +25,12 @@ _parts_loaded = 0
 _records_indexed = 0
 _last_refresh = 0.0
 _last_refresh_iso: str | None = None
+_refresh_error: str | None = None
 _refresh_lock = asyncio.Lock()
 
 
 def _is_synthetic_record(row: dict[str, str]) -> bool:
-    """Only index clearly marked synthetic test records."""
+    """Only index explicitly marked synthetic test rows."""
     name = (row.get("name") or "").strip()
     email = (row.get("email") or "").strip().lower()
     phone = (row.get("phone") or "").strip()
@@ -54,17 +52,19 @@ def _load_bucket_index() -> tuple[dict[str, list[dict[str, str]]], int, int]:
             path = str(entry.get("name") or entry.get("path") or "")
             kind = entry.get("type", "file")
         else:
-            path = str(entry)
-            kind = "file"
+            path, kind = str(entry), "file"
+        # Deliberately do not parse binary Parquet, SQLite, or arbitrary files.
         if kind == "file" and path.endswith(".parquet.csv"):
             csv_paths.append(path)
 
     if not csv_paths:
-        raise RuntimeError(f"No .parquet.csv parts found in {BUCKET_URI}")
+        raise RuntimeError(
+            "No supported synthetic CSV parts found. "
+            "Only explicitly synthetic *.parquet.csv files can be indexed."
+        )
 
     def read_part(path: str) -> tuple[str, list[dict[str, str]]]:
         rows: list[dict[str, str]] = []
-        # These are CSV sidecar files, despite the .parquet.csv suffix.
         with fs.open(path, "rb") as raw:
             stream = io.TextIOWrapper(raw, encoding="utf-8", newline="")
             for row in csv.DictReader(stream):
@@ -83,7 +83,8 @@ def _load_bucket_index() -> tuple[dict[str, list[dict[str, str]]], int, int]:
 
 
 async def refresh_index(force: bool = False) -> None:
-    global _index, _parts_loaded, _records_indexed, _last_refresh, _last_refresh_iso
+    global _index, _parts_loaded, _records_indexed
+    global _last_refresh, _last_refresh_iso, _refresh_error
 
     if not force and _index and time.monotonic() - _last_refresh < CACHE_TTL_SECONDS:
         return
@@ -91,28 +92,39 @@ async def refresh_index(force: bool = False) -> None:
     async with _refresh_lock:
         if not force and _index and time.monotonic() - _last_refresh < CACHE_TTL_SECONDS:
             return
-        new_index, parts, records = await run_in_threadpool(_load_bucket_index)
-        _index = new_index
-        _parts_loaded = parts
-        _records_indexed = records
-        _last_refresh = time.monotonic()
-        _last_refresh_iso = datetime.now(timezone.utc).isoformat()
-        logger.info("Indexed %s synthetic rows from %s bucket parts", records, parts)
+        try:
+            new_index, parts, records = await run_in_threadpool(_load_bucket_index)
+            _index = new_index
+            _parts_loaded = parts
+            _records_indexed = records
+            _last_refresh = time.monotonic()
+            _last_refresh_iso = datetime.now(timezone.utc).isoformat()
+            _refresh_error = None
+            logger.info("Indexed %s synthetic rows from %s CSV parts", records, parts)
+        except Exception as exc:
+            _refresh_error = str(exc)
+            logger.error("Synthetic bucket index unavailable: %s", exc)
+            raise
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    await refresh_index(force=True)
+    # Keep the web service available even if the bucket has no supported
+    # synthetic CSV export. Lookup endpoints remain disabled until one exists.
+    try:
+        await refresh_index(force=True)
+    except Exception:
+        logger.warning("Starting API without a searchable synthetic CSV index.")
     yield
 
 
 app = FastAPI(
     title="Test Database API",
     description=(
-        "Fast lookup over explicitly synthetic records in a public Hugging Face "
-        "bucket. Only Dummy User / example.invalid rows are indexed."
+        "Lookup service restricted to explicitly synthetic CSV records. "
+        "Binary Parquet and database files are not parsed."
     ),
-    version="1.1.0",
+    version="1.2.0",
     lifespan=lifespan,
 )
 
@@ -122,7 +134,7 @@ async def home() -> dict[str, Any]:
     return {
         "name": "Test Database API",
         "status": "online",
-        "database": "public Hugging Face synthetic test bucket",
+        "database": "Hugging Face synthetic test bucket",
         "lookup": "/api/search?number=0000000001",
         "health": "/health",
         "docs": "/docs",
@@ -132,7 +144,7 @@ async def home() -> dict[str, Any]:
 @app.get("/health")
 async def health() -> dict[str, Any]:
     return {
-        "status": "ok" if _index else "loading",
+        "status": "ok" if _index else "needs_synthetic_csv",
         "parts_loaded": _parts_loaded,
         "synthetic_records_indexed": _records_indexed,
         "last_refresh": _last_refresh_iso,
@@ -141,15 +153,19 @@ async def health() -> dict[str, Any]:
 
 @app.get("/api/status")
 async def api_status() -> dict[str, Any]:
-    await refresh_index()
+    try:
+        await refresh_index()
+    except Exception:
+        pass
     return {
-        "success": True,
+        "success": bool(_index),
         "bucket": BUCKET_URI,
         "parts_loaded": _parts_loaded,
         "synthetic_records_indexed": _records_indexed,
         "unique_numbers": len(_index),
         "cache_ttl_seconds": CACHE_TTL_SECONDS,
         "last_refresh": _last_refresh_iso,
+        "message": _refresh_error,
     }
 
 
@@ -160,17 +176,19 @@ async def search_number(
         min_length=10,
         max_length=10,
         pattern=r"^000[0-9]{7}$",
-        description="Synthetic test phone number, e.g. 0000000001",
+        description="Synthetic test number, e.g. 0000000001",
     )
 ) -> dict[str, Any]:
     try:
         await refresh_index()
     except Exception as exc:
-        logger.exception("Bucket refresh failed")
         if not _index:
             raise HTTPException(
                 status_code=503,
-                detail="The public test bucket is temporarily unavailable.",
+                detail=(
+                    "Search is disabled: the bucket must contain explicitly "
+                    "synthetic *.parquet.csv files."
+                ),
             ) from exc
 
     matches = _index.get(number, [])
@@ -187,12 +205,10 @@ async def search_number(
 
 @app.post("/api/reload")
 async def reload_bucket() -> dict[str, Any]:
-    """Manually rebuild the in-memory index after bucket changes."""
     try:
         await refresh_index(force=True)
     except Exception as exc:
-        logger.exception("Manual bucket reload failed")
-        raise HTTPException(status_code=503, detail="Bucket reload failed.") from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {
         "success": True,
         "parts_loaded": _parts_loaded,
