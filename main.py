@@ -162,8 +162,8 @@ async def search_number(
         ...,
         min_length=10,
         max_length=10,
-        pattern=r"^000[0-9]{7}$",
-        description="Synthetic test number only, e.g. 0000000001",
+        pattern=r"^9876543210[0-9]{7}$",
+        description="Synthetic test number only, e.g. 9876543210",
     )
 ) -> dict[str, Any]:
     global _last_scan_iso, _last_error
