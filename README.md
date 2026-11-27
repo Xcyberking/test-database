@@ -1,42 +1,49 @@
-# Test Database API
+# Test Database API — Parquet edition
 
-FastAPI service configured for the public Hugging Face bucket:
+FastAPI service for the Hugging Face bucket:
 
-https://huggingface.co/buckets/Anandsinghsarkar/Indaindb
+- Bucket: https://huggingface.co/buckets/Anandsinghsarkar/Indaindb
+- URI: `hf://buckets/Anandsinghsarkar/Indaindb`
 
-Bucket URI: `hf://buckets/Anandsinghsarkar/Indaindb`
+## Expected Parquet schema
 
-## Important bucket compatibility note
+Each searchable Parquet file must contain these columns:
 
-The current bucket listing contains binary `.parquet` parts and a `users_data.db` database file. This API intentionally does not parse those formats or expose phone-number lookup against that data. The bucket listing did not show the synthetic `.parquet.csv` sidecar files expected by the current safe test-data importer.
+`id, name, phone, email, city, state, pincode, record_type`
 
-The API will start on Render, but search will return HTTP 503 until the bucket contains a separate synthetic-only CSV export.
+## Synthetic-data-only protection
 
-## Synthetic-data guard
+This is a test-data API, not a people-search service. A row is returned only when all of these markers match:
 
-A row is indexed only if:
 - `name` starts with `Dummy User `
 - `email` ends with `@example.invalid`
-- `phone` is numeric and starts with `000`
+- `phone` contains exactly 10 digits and starts with `000`
+- `record_type` is `dummy`, `test`, or `synthetic`
 
-The endpoint accepts only 10-digit test numbers beginning with `000`. Keep these restrictions enabled.
+The request parameter also accepts only a 10-digit number starting with `000`. Do not remove these restrictions or use this service for real people's records.
+
+## Memory and performance
+
+- Parquet is read in bounded Arrow batches; the whole bucket is not loaded into RAM.
+- Only queried test numbers are cached, for `CACHE_TTL_SECONDS`.
+- Each uncached lookup scans compatible Parquet parts. For very large buckets this can take a long time and consume significant bandwidth; a free Render instance may time out or run out of resources.
+- Results are capped by `MAX_RESULTS` (default 100).
+- Files with a different schema are skipped. SQLite and other file formats are ignored.
+
+## Render settings
+
+- Build: `pip install -r requirements.txt`
+- Start: `uvicorn main:app --host 0.0.0.0 --port $PORT`
+- `HF_BUCKET_URI=hf://buckets/Anandsinghsarkar/Indaindb`
+- Public bucket: no HF token is needed. If made private, configure a read-only HF token as a secret and update the filesystem authentication before deploying.
 
 ## Endpoints
 
 - `GET /` — service information
-- `GET /health` — Render health check
-- `GET /api/status` — bucket URI and index status
-- `GET /api/search?number=0000000001` — matching synthetic test rows
-- `POST /api/reload` — manually refresh the synthetic CSV index
+- `GET /health` — health check
+- `GET /api/status` — Parquet file count and cache information
+- `GET /api/search?number=0000000001` — synthetic test lookup
+- `POST /api/reload` — clear cached test lookups
 - `GET /docs` — interactive API docs
 
-## Render
-
-Connect `Xcyberking/test-database` on branch `main`.
-
-- Build: `pip install -r requirements.txt`
-- Start: `uvicorn main:app --host 0.0.0.0 --port $PORT`
-- No HF token is needed while the bucket remains public.
-- `render.yaml` sets `HF_BUCKET_URI` to the new `Indaindb` bucket.
-
-After adding a synthetic-only CSV export, use `POST /api/reload` and check `/api/status`.
+The app does not scan the bucket at startup. The first uncached search starts the scan.
