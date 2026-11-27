@@ -162,7 +162,7 @@ async def search_number(
         ...,
         min_length=10,
         max_length=10,
-        pattern=r"^9876543210[0-9]{7}$",
+        pattern=r"^[0-9]{10}$",
         description="Synthetic test number only, e.g. 9876543210",
     )
 ) -> dict[str, Any]:
