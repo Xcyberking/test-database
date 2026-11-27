@@ -39,13 +39,11 @@ def _is_synthetic(row: dict[str, Any]) -> bool:
     name = _text(row.get("name"))
     email = _text(row.get("email")).lower()
     phone = _text(row.get("phone"))
-    record_type = _text(row.get("record_type")).lower()
     return (
         name.startswith("Dummy User ")
         and email.endswith("@example.invalid")
         and phone.isdigit()
         and phone.startswith("000")
-        and record_type in {"dummy", "test", "synthetic"}
     )
 
 
