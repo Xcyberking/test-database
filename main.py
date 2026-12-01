@@ -22,7 +22,7 @@ logging.basicConfig(level=logging.INFO)
 app = FastAPI(
     title="Indaindb Bucket API",
     description="Private, read-only metadata and monitoring API for a Hugging Face Storage Bucket.",
-    version="0.9.1",
+    version="0.9.2",
 )
 
 ENDPOINT_URL = os.getenv("HF_S3_ENDPOINT", "https://anandsinghsarkar.s3.hf.co")
@@ -88,7 +88,7 @@ def read_object_metadata():
 def home():
     return {
         "name": "Indaindb Bucket API",
-        "version": "0.9.1",
+        "version": "0.9.2",
         "mode": "read-only metadata, monitoring, and indexed full-row lookup",
         "dashboard": "/dashboard",
         "docs": "/docs",
@@ -97,6 +97,7 @@ def home():
         "inspect_layout": "/db/inspect-layout (requires X-API-Key)",
         "schema_check": "/db/schema-check (requires X-API-Key)",
         "lookup": "/db/lookup?number=9876543210 (requires X-API-Key)",
+        "lookup_id": "/db/lookup-id?id=12345 (requires X-API-Key)",
         "demo_lookup": "/demo/lookup?number=9876543210",
     }
 
@@ -374,6 +375,7 @@ h1{margin:0;font-size:25px}.muted{color:#9db0c9}.panel,.card{background:#101f33;
 button{background:#2385f5;color:white;border:0;border-radius:10px;padding:12px 17px;font-weight:700;cursor:pointer}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.label{color:#9db0c9;font-size:13px}.value{font-size:22px;font-weight:700;margin-top:8px;overflow-wrap:anywhere}
 #message{margin-top:12px;color:#9db0c9}.ok{color:#54e0a0}.bad{color:#ff8585}
+pre{background:#07111f;border:1px solid #263b56;border-radius:10px;padding:12px;overflow:auto;max-height:400px;font-size:12px}
 footer{margin-top:18px;color:#8297b3;font-size:13px}
 </style></head><body><main><div class="top"><div><h1>Indaindb Monitor</h1><div class="muted">Read-only storage health dashboard</div></div><button onclick="checkNow()">Refresh status</button></div>
 <section class="panel"><div class="row"><input id="key" type="password" placeholder="Enter API key (kept only in this tab)"><button onclick="saveKey()">Connect</button></div><div id="message">Enter your API key to check storage status.</div></section>
@@ -384,7 +386,14 @@ footer{margin-top:18px;color:#8297b3;font-size:13px}
 <div class="card"><div class="label">Request latency</div><div class="value" id="latency">—</div></div>
 <div class="card"><div class="label">Last modified</div><div class="value" id="modified">—</div></div>
 <div class="card"><div class="label">Last checked</div><div class="value" id="checked">—</div></div>
-</section><footer>Metadata-only HEAD request. The database file contents are not downloaded or exposed by this dashboard.</footer></main>
+</section>
+<section class="panel">
+<div class="label" style="margin-bottom:10px">Lookup</div>
+<div class="row" style="margin-bottom:10px"><input id="numSearch" placeholder="Search by mobile number"><button onclick="lookupNumber()">Find by Number</button></div>
+<div class="row"><input id="idSearch" placeholder="Search by ID"><button onclick="lookupId()">Find by ID</button></div>
+<pre id="lookupResult" style="margin-top:12px;display:none"></pre>
+</section>
+<footer>Metadata-only HEAD request. The database file contents are not downloaded or exposed by this dashboard.</footer></main>
 <script>
 function saveKey(){const k=document.getElementById('key').value.trim();if(!k){msg('Please enter the API key.',false);return}sessionStorage.setItem('indaindb_api_key',k);checkNow()}
 function msg(t,ok){const e=document.getElementById('message');e.textContent=t;e.className=ok?'ok':'bad'}
@@ -400,6 +409,11 @@ document.getElementById('modified').textContent=d.last_modified?new Date(d.last_
 document.getElementById('checked').textContent=d.checked_at?new Date(d.checked_at).toLocaleString():'—';
 msg(d.object_found?'Storage connection is healthy. Metadata check only.':('Storage response: '+(d.provider_code||'object not found')),!!d.object_found);
 }catch(e){msg(e.message,false);document.getElementById('connection').textContent='Check failed';document.getElementById('connection').className='value bad'}}
+function showResult(d){const el=document.getElementById('lookupResult');el.style.display='block';el.textContent=JSON.stringify(d,null,2)}
+async function lookupNumber(){const n=document.getElementById('numSearch').value.trim();const k=sessionStorage.getItem('indaindb_api_key');if(!n||!k){msg('Number and API key required',false);return}
+try{const r=await fetch('/db/lookup?number='+encodeURIComponent(n),{headers:{'X-API-Key':k}});const d=await r.json();showResult(d)}catch(e){showResult({error:e.message})}}
+async function lookupId(){const i=document.getElementById('idSearch').value.trim();const k=sessionStorage.getItem('indaindb_api_key');if(!i||!k){msg('ID and API key required',false);return}
+try{const r=await fetch('/db/lookup-id?id='+encodeURIComponent(i),{headers:{'X-API-Key':k}});const d=await r.json();showResult(d)}catch(e){showResult({error:e.message})}}
 document.getElementById('key').value=sessionStorage.getItem('indaindb_api_key')||'';
 </script></body></html>""")
 
@@ -909,3 +923,111 @@ def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail="Remote database range request failed")
     except (ValueError, IndexError, UnicodeError) as exc:
         raise HTTPException(status_code=422, detail=f"Full-row lookup could not complete: {str(exc)}")
+
+
+@app.get("/db/lookup-id")
+def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
+    """Lookup users table by primary key id using the id index, or rowid if id is INTEGER PRIMARY KEY."""
+    require_api_key(x_api_key)
+    target = id.strip()
+    if not target or len(target) > 32:
+        raise HTTPException(status_code=400, detail="Enter a valid ID value up to 32 characters")
+    started = time.perf_counter()
+    try:
+        client = s3_client()
+        page_stats = {"remote_page_reads": 0, "cache_hits": 0}
+        objects = _remote_schema_objects(client)
+
+        table_obj = next((o for o in objects if o["type"] == "table"
+                          and o["name"] == "users"), None)
+        if not table_obj or not isinstance(table_obj.get("root_page"), int) or table_obj["root_page"] < 2:
+            raise HTTPException(status_code=422, detail="Expected users table root page was not found")
+
+        column_names = _parse_column_names(table_obj.get("sql") or "")
+        if "id" not in [c.lower() for c in column_names]:
+            raise HTTPException(status_code=422, detail="users table has no 'id' column")
+
+        # Try to find an explicit index on the id column.
+        id_index = None
+        for obj in objects:
+            if obj["type"] != "index" or obj.get("table_name") != "users":
+                continue
+            sql = obj.get("sql") or ""
+            m = re.search(
+                r'\bON\s+(?:users|"users"|\[users\])\s*\(\s*(?:"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))',
+                sql, flags=re.IGNORECASE,
+            )
+            if not m:
+                continue
+            col = next((c for c in m.groups() if c), None)
+            if col and col.lower() == "id":
+                id_index = obj
+                break
+
+        def _fmt_address(addr):
+            if not isinstance(addr, str):
+                return addr
+            parts = [p.strip() for p in addr.split("!") if p and p.strip()]
+            return ", ".join(parts)
+
+        rows = []
+        raw_count = 0
+        pages_walked = 0
+
+        if id_index and isinstance(id_index.get("root_page"), int) and id_index["root_page"] >= 2:
+            rowids, pages_walked = _remote_find_index_entry_rowids(
+                client, int(id_index["root_page"]), target, stats=page_stats
+            )
+            raw_count = len(rowids)
+            for rowid in rowids:
+                record = _remote_table_lookup_by_rowid(
+                    client, int(table_obj["root_page"]), rowid, stats=page_stats
+                )
+                if record is None:
+                    continue
+                row = {name: (record[i] if i < len(record) else None)
+                       for i, name in enumerate(column_names)}
+                row["formatted_address"] = _fmt_address(row.get("address"))
+                rows.append(row)
+        else:
+            # No explicit index. Fall back to rowid lookup only if id is INTEGER PRIMARY KEY.
+            table_sql = (table_obj.get("sql") or "").lower()
+            is_int_pk = bool(re.search(r'\bid\b\s+integer\s+primary\s+key', table_sql))
+            if not is_int_pk:
+                raise HTTPException(
+                    status_code=422,
+                    detail="No index on 'id' and 'id' is not INTEGER PRIMARY KEY; lookup unsupported"
+                )
+            if not target.isdigit():
+                raise HTTPException(status_code=400, detail="ID must be numeric for this table layout")
+            record = _remote_table_lookup_by_rowid(
+                client, int(table_obj["root_page"]), int(target), stats=page_stats
+            )
+            if record is not None:
+                row = {name: (record[i] if i < len(record) else None)
+                       for i, name in enumerate(column_names)}
+                row["formatted_address"] = _fmt_address(row.get("address"))
+                rows.append(row)
+                raw_count = 1
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+        logger.info(
+            "lookup-id target=%s rows=%d rowids=%d pages_walked=%d remote_pages=%d cache_hits=%d latency_ms=%s",
+            target[:2], len(rows), raw_count, pages_walked,
+            page_stats["remote_page_reads"], page_stats["cache_hits"], elapsed_ms,
+        )
+
+        return {
+            "status": "success" if rows else "not_found",
+            "success": bool(rows),
+            "message": "Records found successfully" if rows else "No records found",
+            "count": len(rows),
+            "raw_count": raw_count,
+            "data": rows,
+        }
+    except HTTPException:
+        raise
+    except (ClientError, BotoCoreError):
+        raise HTTPException(status_code=502, detail="Remote database range request failed")
+    except (ValueError, IndexError, UnicodeError) as exc:
+        raise HTTPException(status_code=422, detail=f"ID lookup could not complete: {str(exc)}")
