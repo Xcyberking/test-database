@@ -21,7 +21,7 @@ logging.basicConfig(level=logging.INFO)
 app = FastAPI(
     title="AllIndiaDB Bucket API",
     description="Private, read-only multi-source lookup API (SQLite + Parquet) for a Hugging Face Storage Bucket.",
-    version="2.1.0",
+    version="2.1.1",
 )
 
 # ─── CONFIG ───
@@ -82,7 +82,7 @@ def require_api_key(value: str | None):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
-# ─── S3 CLIENT ───
+# ─── S3 CLIENT (fixed: removed unsupported checksum params) ───
 def s3_client():
     if not ACCESS_KEY or not SECRET_KEY:
         raise HTTPException(status_code=503, detail="Storage credentials are not configured")
@@ -94,8 +94,6 @@ def s3_client():
         config=Config(
             region_name="us-east-1",
             s3={"addressing_style": "path"},
-            request_checksum_calculation="when_required",
-            response_checksum_validation="when_required",
             connect_timeout=8,
             read_timeout=60,
             retries={"max_attempts": 2, "mode": "standard"},
@@ -596,20 +594,17 @@ def _read_parquet_file(fs, object_key: str):
 
 
 def _search_parquet_table(table, target: str, search_columns: list[str]):
-    """Search parquet table — match target in any search_column (string cast)."""
     import pyarrow.compute as pc
+    import pyarrow as pa
 
     table_cols_lower = {c.lower(): c for c in table.column_names}
 
-    # 1. exact column name match (case-insensitive)
     matched_columns = []
     for sc in search_columns:
         if sc.lower() in table_cols_lower:
             matched_columns.append(table_cols_lower[sc.lower()])
 
-    # 2. fallback: all string columns
     if not matched_columns:
-        import pyarrow as pa
         matched_columns = [
             c for c in table.column_names
             if pa.types.is_string(table.schema.field(c).type)
@@ -637,7 +632,6 @@ def _search_parquet_table(table, target: str, search_columns: list[str]):
 
 
 def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, target: str):
-    """Search target across all files of a parquet dataset."""
     stats = {"files_read": 0, "rows_matched": 0, "dataset": dataset_name,
              "files_total": len(dataset_config["keys"])}
     rows = []
@@ -662,7 +656,6 @@ def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, targ
 
 
 def _parquet_file_info(fs, object_key: str, client=None):
-    """Read parquet footer (schema, row count, row groups) without reading data."""
     import pyarrow.parquet as pq
     path = f"{BUCKET_NAME}/{object_key}"
     with fs.open(path, "rb") as f:
@@ -690,7 +683,7 @@ def _parquet_file_info(fs, object_key: str, client=None):
 def home():
     return {
         "name": "AllIndiaDB Bucket API",
-        "version": "2.1.0",
+        "version": "2.1.1",
         "mode": "multi-source: SQLite + Parquet, indexed lookup",
         "bucket": BUCKET_NAME,
         "sqlite_databases": list(SQLITE_DATABASES.keys()),
@@ -824,7 +817,6 @@ def db_monitor(x_api_key: str | None = Header(default=None)):
 # ─── PARQUET LIST ───
 @app.get("/db/parquet/list")
 def parquet_list(x_api_key: str | None = Header(default=None)):
-    """List all parquet files with schema, row count, size."""
     require_api_key(x_api_key)
     try:
         client = s3_client()
@@ -847,7 +839,6 @@ def parquet_list(x_api_key: str | None = Header(default=None)):
 # ─── SQLITE LOOKUP (multi-db) ───
 @app.get("/db/lookup")
 async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
-    """Search users_data.db + users1_data.db by mobile number."""
     require_api_key(x_api_key)
     target = number.strip()
     if not target or len(target) > 32 or not target.isdigit():
@@ -899,7 +890,6 @@ async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
 # ─── SQLITE LOOKUP BY ID ───
 @app.get("/db/lookup-id")
 async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
-    """Search users_data.db + users1_data.db by id."""
     require_api_key(x_api_key)
     target = id.strip()
     if not target or len(target) > 32:
@@ -950,7 +940,6 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
 # ─── AADHAR LOOKUP (parquet) ───
 @app.get("/db/lookup-aadhar")
 async def db_lookup_aadhar(aadhar: str, x_api_key: str | None = Header(default=None)):
-    """Search idx_aadhar.*.parquet by aadhar number. Full proper lookup like number/id."""
     require_api_key(x_api_key)
     target = re.sub(r"\s+", "", aadhar.strip())
     if not target or not target.isdigit() or not (8 <= len(target) <= 16):
@@ -982,10 +971,9 @@ async def db_lookup_aadhar(aadhar: str, x_api_key: str | None = Header(default=N
     }
 
 
-# ─── EMAIL LOOKUP (parquet) — full proper lookup ───
+# ─── EMAIL LOOKUP (parquet) ───
 @app.get("/db/lookup-email")
 async def db_lookup_email(email: str, x_api_key: str | None = Header(default=None)):
-    """Search userdata.email.parquet by email. Full proper lookup like number/id/aadhar."""
     require_api_key(x_api_key)
     target = email.strip().lower()
     if not target or "@" not in target or len(target) > 254:
@@ -1017,10 +1005,9 @@ async def db_lookup_email(email: str, x_api_key: str | None = Header(default=Non
     }
 
 
-# ─── LOOKUP-ALL (auto-detect across all sources) ───
+# ─── LOOKUP-ALL ───
 @app.get("/db/lookup-all")
 async def db_lookup_all(value: str, x_api_key: str | None = Header(default=None)):
-    """Auto-detect value type and search all relevant sources."""
     require_api_key(x_api_key)
     target = value.strip()
     if not target or len(target) > 254:
