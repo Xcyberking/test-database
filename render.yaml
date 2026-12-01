@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: allindiadb-api
+    name: indaindb-api
     runtime: python
     plan: free
     buildCommand: pip install --upgrade pip setuptools wheel && pip install -r requirements.txt
@@ -21,16 +21,6 @@ services:
         sync: false
       - key: API_KEY
         generateValue: true
-      - key: PING_INTERVAL_SECONDS
-        value: "600"
-      - key: PING_STARTUP_DELAY
-        value: "20"
-      - key: PARALLEL_PAGE_WORKERS
-        value: "8"
-      - key: RESPONSE_CACHE_TTL
-        value: "300"
-      - key: PAGE_CACHE_LIMIT
-        value: "4096"
 
   - type: cron
     name: indaindb-keepalive
@@ -41,4 +31,4 @@ services:
       sh -c 'curl -fsS -m 15 "$SELF_PING_URL/health" || exit 1'
     envVars:
       - key: SELF_PING_URL
-        value: https://test-database-dc4y.onrender.com/
+        value: https://test-database-dc4y.onrender.com
