@@ -21,7 +21,7 @@ logging.basicConfig(level=logging.INFO)
 app = FastAPI(
     title="AllIndiaDB Bucket API",
     description="Private, read-only metadata, monitoring, and multi-source lookup API for a Hugging Face Storage Bucket.",
-    version="2.0.0",
+    version="2.1.0",
 )
 
 # ─── CONFIG ───
@@ -31,25 +31,21 @@ ACCESS_KEY = os.getenv("AWS_ACCESS_KEY_ID")
 SECRET_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 API_KEY = os.getenv("API_KEY")
 
-# ─── SQLITE DATABASES ───
+# ─── SQLITE DATABASES (icmr.db removed) ───
 SQLITE_DATABASES = {
     "users_data.db": {
         "object_key": os.getenv("HF_OBJECT_USERS", "users_data.db"),
         "table": os.getenv("HF_TABLE_USERS", "users"),
         "mobile_index": os.getenv("HF_IDX_MOBILE_USERS", "idx_mobile"),
         "id_index": os.getenv("HF_IDX_ID_USERS", "idx_id"),
+        "email_index": os.getenv("HF_IDX_EMAIL_USERS", "idx_email"),
     },
     "users1_data.db": {
         "object_key": os.getenv("HF_OBJECT_USERS1", "users1_data.db"),
         "table": os.getenv("HF_TABLE_USERS1", "users"),
         "mobile_index": os.getenv("HF_IDX_MOBILE_USERS1", "idx_mobile"),
         "id_index": os.getenv("HF_IDX_ID_USERS1", "idx_id"),
-    },
-    "icmr.db": {
-        "object_key": os.getenv("HF_OBJECT_ICMR", "icmr.db"),
-        "table": os.getenv("HF_TABLE_ICMR", "users"),
-        "mobile_index": os.getenv("HF_IDX_MOBILE_ICMR", "idx_mobile"),
-        "id_index": os.getenv("HF_IDX_ID_ICMR", "idx_id"),
+        "email_index": os.getenv("HF_IDX_EMAIL_USERS1", "idx_email"),
     },
 }
 
@@ -132,7 +128,7 @@ def read_object_metadata(object_key: str | None = None):
     }
 
 
-# ─── SQLITE HELPERS (unchanged core) ───
+# ─── SQLITE HELPERS ───
 def _sqlite_varint(data: bytes, offset: int):
     value = 0
     for i in range(9):
@@ -444,6 +440,15 @@ def _fmt_address(addr):
     return ", ".join(parts)
 
 
+def _row_from_record(record, column_names, db_name):
+    row = {name: (record[i] if i < len(record) else None)
+           for i, name in enumerate(column_names)}
+    row["formatted_address"] = _fmt_address(row.get("address"))
+    row["source_db"] = db_name
+    row["source_type"] = "sqlite"
+    return row
+
+
 # ─── SQLITE LOOKUP HELPERS ───
 def _lookup_by_number_in_db(client, db_name: str, db_config: dict, target: str):
     object_key = db_config["object_key"]
@@ -464,7 +469,6 @@ def _lookup_by_number_in_db(client, db_name: str, db_config: dict, target: str):
         raise ValueError(f"{db_name}: table '{table_name}' not found")
 
     column_names = _parse_column_names(table_obj.get("sql") or "")
-
     rowids, pages_walked = _remote_find_index_entry_rowids(
         client, object_key, int(index_obj["root_page"]), target, stats=stats
     )
@@ -474,14 +478,8 @@ def _lookup_by_number_in_db(client, db_name: str, db_config: dict, target: str):
         record = _remote_table_lookup_by_rowid(
             client, object_key, int(table_obj["root_page"]), rowid, stats=stats
         )
-        if record is None:
-            continue
-        row = {name: (record[i] if i < len(record) else None)
-               for i, name in enumerate(column_names)}
-        row["formatted_address"] = _fmt_address(row.get("address"))
-        row["source_db"] = db_name
-        row["source_type"] = "sqlite"
-        rows.append(row)
+        if record is not None:
+            rows.append(_row_from_record(record, column_names, db_name))
 
     stats["pages_walked"] = pages_walked
     stats["rowids"] = len(rowids)
@@ -535,14 +533,8 @@ def _lookup_by_id_in_db(client, db_name: str, db_config: dict, target: str):
             record = _remote_table_lookup_by_rowid(
                 client, object_key, int(table_obj["root_page"]), rowid, stats=stats
             )
-            if record is None:
-                continue
-            row = {name: (record[i] if i < len(record) else None)
-                   for i, name in enumerate(column_names)}
-            row["formatted_address"] = _fmt_address(row.get("address"))
-            row["source_db"] = db_name
-            row["source_type"] = "sqlite"
-            rows.append(row)
+            if record is not None:
+                rows.append(_row_from_record(record, column_names, db_name))
     else:
         table_sql = (table_obj.get("sql") or "").lower()
         is_int_pk = bool(re.search(r'\bid\b\s+integer\s+primary\s+key', table_sql))
@@ -554,16 +546,126 @@ def _lookup_by_id_in_db(client, db_name: str, db_config: dict, target: str):
             client, object_key, int(table_obj["root_page"]), int(target), stats=stats
         )
         if record is not None:
-            row = {name: (record[i] if i < len(record) else None)
-                   for i, name in enumerate(column_names)}
-            row["formatted_address"] = _fmt_address(row.get("address"))
-            row["source_db"] = db_name
-            row["source_type"] = "sqlite"
-            rows.append(row)
+            rows.append(_row_from_record(record, column_names, db_name))
             raw_count = 1
 
     stats["pages_walked"] = pages_walked
     stats["rowids"] = raw_count
+    return rows, stats
+
+
+def _find_email_index(objects, table_name, preferred_name=None):
+    """Find an index on the 'email' column (explicit name preferred, else by SQL)."""
+    for obj in objects:
+        if obj["type"] != "index" or obj.get("table_name") != table_name:
+            continue
+        if preferred_name and obj["name"] == preferred_name:
+            sql = (obj.get("sql") or "").lower()
+            if "email" in sql or not sql:
+                return obj
+            # even if SQL doesn't mention it, trust the configured name
+            return obj
+    for obj in objects:
+        if obj["type"] != "index" or obj.get("table_name") != table_name:
+            continue
+        sql = obj.get("sql") or ""
+        m = re.search(
+            r'\bON\s+(?:[\"\[]?[\w]+[\"\]]?)\s*\(\s*(?:"([^"]+)"|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))',
+            sql, flags=re.IGNORECASE,
+        )
+        if not m:
+            continue
+        col = next((c for c in m.groups() if c), None)
+        if col and col.lower() in ("email", "email_address", "mail", "e_mail"):
+            return obj
+    return None
+
+
+def _lookup_by_email_in_db(client, db_name: str, db_config: dict, target: str):
+    """Look up rows by email in a SQLite DB — uses email index if present,
+    else falls back to full table scan via index over known email column."""
+    object_key = db_config["object_key"]
+    stats = {"remote_page_reads": 0, "cache_hits": 0, "db": db_name, "strategy": None}
+
+    objects = _remote_schema_objects(client, object_key)
+    table_name = db_config["table"]
+    table_obj = next((o for o in objects if o["type"] == "table"
+                      and o["name"] == table_name), None)
+    if not table_obj or not isinstance(table_obj.get("root_page"), int) or table_obj["root_page"] < 2:
+        raise ValueError(f"{db_name}: table '{table_name}' not found")
+
+    column_names = _parse_column_names(table_obj.get("sql") or "")
+    lower_cols = [c.lower() for c in column_names]
+    email_col_idx = None
+    for cand in ("email", "email_address", "mail", "e_mail"):
+        if cand in lower_cols:
+            email_col_idx = lower_cols.index(cand)
+            break
+    if email_col_idx is None:
+        raise ValueError(f"{db_name}: no email column in table")
+
+    email_idx = _find_email_index(objects, table_name, db_config.get("email_index"))
+    rows = []
+    pages_walked = 0
+
+    if email_idx and isinstance(email_idx.get("root_page"), int) and email_idx["root_page"] >= 2:
+        stats["strategy"] = "email_index"
+        rowids, pages_walked = _remote_find_index_entry_rowids(
+            client, object_key, int(email_idx["root_page"]), target, stats=stats
+        )
+        for rowid in rowids:
+            record = _remote_table_lookup_by_rowid(
+                client, object_key, int(table_obj["root_page"]), rowid, stats=stats
+            )
+            if record is not None:
+                rows.append(_row_from_record(record, column_names, db_name))
+    else:
+        # Fallback: full table scan (bounded) matching email column value
+        stats["strategy"] = "table_scan"
+        root_page = int(table_obj["root_page"])
+        stack = [root_page]
+        visited = set()
+        scanned_pages = 0
+        max_scan_pages = 20000
+        while stack and scanned_pages < max_scan_pages:
+            pn = stack.pop()
+            if pn in visited:
+                continue
+            visited.add(pn)
+            scanned_pages += 1
+            page = _remote_sqlite_page(client, object_key, pn, stats)
+            ptype = page[0]
+            if ptype == 0x05:
+                count = int.from_bytes(page[3:5], "big")
+                right_child = int.from_bytes(page[8:12], "big")
+                for i in range(count):
+                    offset = int.from_bytes(page[12 + 2 * i:14 + 2 * i], "big")
+                    child = int.from_bytes(page[offset:offset + 4], "big")
+                    stack.append(child)
+                stack.append(right_child)
+            elif ptype == 0x0D:
+                count = int.from_bytes(page[3:5], "big")
+                usable = 4096 - page[20]
+                for i in range(count):
+                    offset = int.from_bytes(page[8 + 2 * i:10 + 2 * i], "big")
+                    payload_size, pos = _sqlite_varint(page, offset)
+                    try:
+                        if payload_size <= usable - 35 and pos + payload_size <= 4096:
+                            record = _sqlite_record(page[pos:pos + payload_size])
+                        else:
+                            record = _remote_read_overflow_record(
+                                client, object_key, page, pos, payload_size, usable, stats
+                            )
+                    except Exception:
+                        continue
+                    if record and email_col_idx < len(record):
+                        val = record[email_col_idx]
+                        if isinstance(val, str) and val.strip().lower() == target.lower():
+                            rows.append(_row_from_record(record, column_names, db_name))
+        pages_walked = scanned_pages
+
+    stats["pages_walked"] = pages_walked
+    stats["rowids"] = len(rows)
     return rows, stats
 
 
@@ -600,12 +702,10 @@ def _search_parquet_table(table, target: str, search_columns: list[str]):
     column_names = [c for c in table.column_names]
     matched_columns = [c for c in column_names if c.lower() in [s.lower() for s in search_columns]]
     if not matched_columns:
-        # agar koi expected column nahi mila, to fallback: string columns me dhundo
         matched_columns = [c for c in column_names if str(table.schema.field(c).type) == "string"]
         if not matched_columns:
             return []
 
-    # OR across matched columns
     mask = None
     for col in matched_columns:
         try:
@@ -621,7 +721,6 @@ def _search_parquet_table(table, target: str, search_columns: list[str]):
     if filtered.num_rows == 0:
         return []
 
-    # Convert to list of dicts, cast to python types
     return filtered.to_pylist()
 
 
@@ -654,8 +753,8 @@ def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, targ
 def home():
     return {
         "name": "AllIndiaDB Bucket API",
-        "version": "2.0.0",
-        "mode": "multi-source: SQLite + Parquet, indexed lookup",
+        "version": "2.1.0",
+        "mode": "multi-source: SQLite + Parquet, indexed lookup (number/id/email)",
         "bucket": BUCKET_NAME,
         "sqlite_databases": list(SQLITE_DATABASES.keys()),
         "parquet_datasets": {k: v["keys"] for k, v in PARQUET_DATASETS.items()},
@@ -786,7 +885,6 @@ def db_monitor(x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail="Monitoring failed")
 
 
-# ─── NEW: Parquet dataset listing & inspection ───
 @app.get("/db/parquet/list")
 def parquet_list(x_api_key: str | None = Header(default=None)):
     """List all parquet files + their sizes + columns + row counts."""
@@ -800,12 +898,11 @@ def parquet_list(x_api_key: str | None = Header(default=None)):
             for object_key in cfg["keys"]:
                 try:
                     head = client.head_object(Bucket=BUCKET_NAME, Key=object_key)
-                    # read schema only (footer metadata)
                     import pyarrow.parquet as pq
                     path = f"{BUCKET_NAME}/{object_key}"
                     with fs.open(path, "rb") as f:
                         pf = pq.ParquetFile(f)
-                        schema = [{"name": f.name, "type": str(f.type)} for f in pf.schema_arrow]
+                        schema = [{"name": fld.name, "type": str(fld.type)} for fld in pf.schema_arrow]
                         num_rows = pf.metadata.num_rows
                         num_row_groups = pf.metadata.num_row_groups
                     files.append({
@@ -824,68 +921,57 @@ def parquet_list(x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail=f"Parquet listing failed: {exc}")
 
 
-# ─── MULTI-SQLITE LOOKUP BY NUMBER ───
+# ─── LOOKUP BY NUMBER (all SQLite + parquet phone + parquet aadhar if 12-16 digits) ───
 @app.get("/db/lookup")
 async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
-    """Search ALL SQLite databases AND all parquet phone/email datasets for the number."""
     require_api_key(x_api_key)
     target = number.strip()
     if not target or len(target) > 32 or not target.isdigit():
         raise HTTPException(status_code=400, detail="Enter a numeric value up to 32 digits")
 
     started = time.perf_counter()
+    is_aadhar = 12 <= len(target) <= 16
 
     def _sync_worker():
         client = s3_client()
         fs = _s3fs_filesystem()
-        results = []
-        errors = []
-        stats_all = {}
+        results, errors, stats_all = [], [], {}
 
-        # SQLite databases in parallel
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES)) as pool:
-            futures = {
-                pool.submit(_lookup_by_number_in_db, client, name, cfg, target): ("sqlite", name)
-                for name, cfg in SQLITE_DATABASES.items()
-            }
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES) + 2) as pool:
+            futures = {}
+            for name, cfg in SQLITE_DATABASES.items():
+                futures[pool.submit(_lookup_by_number_in_db, client, name, cfg, target)] = ("sqlite", name)
+            futures[pool.submit(_lookup_in_parquet_dataset, fs, "idx_phone",
+                                 PARQUET_DATASETS["idx_phone"], target)] = ("parquet", "idx_phone")
+            if is_aadhar:
+                futures[pool.submit(_lookup_in_parquet_dataset, fs, "idx_aadhar",
+                                     PARQUET_DATASETS["idx_aadhar"], target)] = ("parquet", "idx_aadhar")
             for fut in concurrent.futures.as_completed(futures):
                 kind, name = futures[fut]
                 try:
-                    rows, stats = fut.result()
-                    results.extend(rows)
-                    stats_all[name] = stats
+                    res = fut.result()
+                    if kind == "sqlite":
+                        rows, stats = res
+                        results.extend(rows)
+                        stats_all[name] = stats
+                    else:
+                        rows, stats, errs = res
+                        results.extend(rows)
+                        stats_all[name] = stats
+                        if errs:
+                            errors.extend([{"source": name, "type": "parquet", **e} for e in errs])
                 except Exception as exc:
                     errors.append({"source": name, "type": kind, "error": str(exc)})
-
-        # Parquet phone + email datasets (also parallel)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(PARQUET_DATASETS)) as pool:
-            futures = {
-                pool.submit(_lookup_in_parquet_dataset, fs, name, cfg, target): name
-                for name, cfg in PARQUET_DATASETS.items()
-            }
-            for fut in concurrent.futures.as_completed(futures):
-                name = futures[fut]
-                try:
-                    rows, stats, errs = fut.result()
-                    results.extend(rows)
-                    stats_all[name] = stats
-                    if errs:
-                        errors.extend([{"source": name, "type": "parquet", **e} for e in errs])
-                except Exception as exc:
-                    errors.append({"source": name, "type": "parquet", "error": str(exc)})
 
         return results, errors, stats_all
 
     try:
         rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync_worker)
     except Exception as exc:
-        logger.exception("multi-source lookup crashed")
+        logger.exception("multi-source number lookup crashed")
         raise HTTPException(status_code=502, detail=f"Lookup failed: {exc}")
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    logger.info("lookup target=%s* rows=%d errors=%d latency_ms=%s",
-                target[:2], len(rows), len(errors), elapsed_ms)
-
     by_source = {}
     for row in rows:
         src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
@@ -896,6 +982,7 @@ async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
         "success": bool(rows),
         "message": "Records found successfully" if rows else "No records found",
         "count": len(rows),
+        "search_type": "aadhar_or_phone" if is_aadhar else "phone",
         "sources": {s: len(r) for s, r in by_source.items()},
         "errors": errors,
         "stats": stats_all,
@@ -903,7 +990,7 @@ async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
     }
 
 
-# ─── MULTI-SQLITE LOOKUP BY ID ───
+# ─── LOOKUP BY ID (all SQLite) ───
 @app.get("/db/lookup-id")
 async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
@@ -915,9 +1002,7 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
 
     def _sync_worker():
         client = s3_client()
-        results = []
-        errors = []
-        stats_all = {}
+        results, errors, stats_all = [], [], {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES)) as pool:
             futures = {
                 pool.submit(_lookup_by_id_in_db, client, name, cfg, target): name
@@ -938,7 +1023,6 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Lookup failed: {exc}")
 
-    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     by_source = {}
     for row in rows:
         src = row.get("source_db", "unknown")
@@ -956,10 +1040,72 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
     }
 
 
-# ─── NEW: LOOKUP BY AADHAR (parquet only) ───
+# ─── LOOKUP BY EMAIL (all SQLite email index/scan + parquet email) ───
+@app.get("/db/lookup-email")
+async def db_lookup_email(email: str, x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
+    target = email.strip()
+    if not target or "@" not in target or len(target) > 254:
+        raise HTTPException(status_code=400, detail="Enter a valid email address")
+
+    started = time.perf_counter()
+
+    def _sync_worker():
+        client = s3_client()
+        fs = _s3fs_filesystem()
+        results, errors, stats_all = [], [], {}
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES) + 1) as pool:
+            futures = {}
+            for name, cfg in SQLITE_DATABASES.items():
+                futures[pool.submit(_lookup_by_email_in_db, client, name, cfg, target)] = ("sqlite", name)
+            futures[pool.submit(_lookup_in_parquet_dataset, fs, "userdata_email",
+                                 PARQUET_DATASETS["userdata_email"], target)] = ("parquet", "userdata_email")
+            for fut in concurrent.futures.as_completed(futures):
+                kind, name = futures[fut]
+                try:
+                    res = fut.result()
+                    if kind == "sqlite":
+                        rows, stats = res
+                        results.extend(rows)
+                        stats_all[name] = stats
+                    else:
+                        rows, stats, errs = res
+                        results.extend(rows)
+                        stats_all[name] = stats
+                        if errs:
+                            errors.extend([{"source": name, "type": "parquet", **e} for e in errs])
+                except Exception as exc:
+                    errors.append({"source": name, "type": kind, "error": str(exc)})
+
+        return results, errors, stats_all
+
+    try:
+        rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync_worker)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Email lookup failed: {exc}")
+
+    by_source = {}
+    for row in rows:
+        src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
+        by_source.setdefault(src, []).append(row)
+
+    return {
+        "status": "success" if rows else "not_found",
+        "success": bool(rows),
+        "message": "Records found" if rows else "No records found",
+        "count": len(rows),
+        "search_type": "email",
+        "sources": {s: len(r) for s, r in by_source.items()},
+        "errors": errors,
+        "stats": stats_all,
+        "data": rows,
+    }
+
+
+# ─── LOOKUP BY AADHAR (parquet only) ───
 @app.get("/db/lookup-aadhar")
 async def db_lookup_aadhar(aadhar: str, x_api_key: str | None = Header(default=None)):
-    """Search idx_aadhar.*.parquet files for the aadhar number."""
     require_api_key(x_api_key)
     target = re.sub(r"\s+", "", aadhar.strip())
     if not target or not target.isdigit() or not (12 <= len(target) <= 16):
@@ -969,15 +1115,13 @@ async def db_lookup_aadhar(aadhar: str, x_api_key: str | None = Header(default=N
 
     def _sync_worker():
         fs = _s3fs_filesystem()
-        cfg = PARQUET_DATASETS["idx_aadhar"]
-        return _lookup_in_parquet_dataset(fs, "idx_aadhar", cfg, target)
+        return _lookup_in_parquet_dataset(fs, "idx_aadhar", PARQUET_DATASETS["idx_aadhar"], target)
 
     try:
         rows, stats, errs = await asyncio.get_event_loop().run_in_executor(None, _sync_worker)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Aadhar lookup failed: {exc}")
 
-    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     return {
         "status": "success" if rows else "not_found",
         "success": bool(rows),
@@ -990,50 +1134,14 @@ async def db_lookup_aadhar(aadhar: str, x_api_key: str | None = Header(default=N
     }
 
 
-# ─── NEW: LOOKUP BY EMAIL (parquet only) ───
-@app.get("/db/lookup-email")
-async def db_lookup_email(email: str, x_api_key: str | None = Header(default=None)):
-    """Search userdata.email.parquet for the email."""
-    require_api_key(x_api_key)
-    target = email.strip()
-    if not target or "@" not in target or len(target) > 254:
-        raise HTTPException(status_code=400, detail="Enter a valid email address")
-
-    started = time.perf_counter()
-
-    def _sync_worker():
-        fs = _s3fs_filesystem()
-        cfg = PARQUET_DATASETS["userdata_email"]
-        return _lookup_in_parquet_dataset(fs, "userdata_email", cfg, target)
-
-    try:
-        rows, stats, errs = await asyncio.get_event_loop().run_in_executor(None, _sync_worker)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Email lookup failed: {exc}")
-
-    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    return {
-        "status": "success" if rows else "not_found",
-        "success": bool(rows),
-        "message": "Records found" if rows else "No records found",
-        "count": len(rows),
-        "search_type": "email",
-        "stats": stats,
-        "errors": errs,
-        "data": rows,
-    }
-
-
-# ─── NEW: LOOKUP-ALL (search everything, auto-detect value type) ───
+# ─── LOOKUP-ALL (auto-detect: number / aadhar / email) ───
 @app.get("/db/lookup-all")
 async def db_lookup_all(value: str, x_api_key: str | None = Header(default=None)):
-    """Search across every source: SQLite (if numeric), parquet phone, aadhar, email (auto-detect)."""
     require_api_key(x_api_key)
     target = value.strip()
     if not target or len(target) > 254:
         raise HTTPException(status_code=400, detail="Invalid search value")
 
-    # detect type
     is_digits = target.isdigit()
     is_email = "@" in target
     is_aadhar = is_digits and 12 <= len(target) <= 16
@@ -1043,21 +1151,33 @@ async def db_lookup_all(value: str, x_api_key: str | None = Header(default=None)
     def _sync_worker():
         client = s3_client()
         fs = _s3fs_filesystem()
-        results = []
-        errors = []
-        stats_all = {}
+        results, errors, stats_all = [], [], {}
 
         if is_email:
-            # email only
-            try:
-                rows, stats, errs = _lookup_in_parquet_dataset(
-                    fs, "userdata_email", PARQUET_DATASETS["userdata_email"], target)
-                results.extend(rows)
-                stats_all["userdata_email"] = stats
-                if errs:
-                    errors.extend([{"source": "userdata_email", "type": "parquet", **e} for e in errs])
-            except Exception as exc:
-                errors.append({"source": "userdata_email", "type": "parquet", "error": str(exc)})
+            # SQLite email (both DBs) + parquet email
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES) + 1) as pool:
+                futures = {}
+                for name, cfg in SQLITE_DATABASES.items():
+                    futures[pool.submit(_lookup_by_email_in_db, client, name, cfg, target)] = ("sqlite", name)
+                futures[pool.submit(_lookup_in_parquet_dataset, fs, "userdata_email",
+                                     PARQUET_DATASETS["userdata_email"], target)] = ("parquet", "userdata_email")
+                for fut in concurrent.futures.as_completed(futures):
+                    kind, name = futures[fut]
+                    try:
+                        res = fut.result()
+                        if kind == "sqlite":
+                            rows, stats = res
+                            results.extend(rows)
+                            stats_all[name] = stats
+                        else:
+                            rows, stats, errs = res
+                            results.extend(rows)
+                            stats_all[name] = stats
+                            if errs:
+                                errors.extend([{"source": name, "type": "parquet", **e} for e in errs])
+                    except Exception as exc:
+                        errors.append({"source": name, "type": kind, "error": str(exc)})
+
         elif is_digits:
             # SQLite by number + parquet phone + parquet aadhar (if 12+ digits)
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES) + 2) as pool:
@@ -1085,13 +1205,16 @@ async def db_lookup_all(value: str, x_api_key: str | None = Header(default=None)
                                 errors.extend([{"source": name, "type": "parquet", **e} for e in errs])
                     except Exception as exc:
                         errors.append({"source": name, "type": kind, "error": str(exc)})
+
         else:
-            # text — no SQLite/parquet searchable, but try email parquet anyway
+            # Plain text — try email parquet only
             try:
                 rows, stats, errs = _lookup_in_parquet_dataset(
                     fs, "userdata_email", PARQUET_DATASETS["userdata_email"], target)
                 results.extend(rows)
                 stats_all["userdata_email"] = stats
+                if errs:
+                    errors.extend([{"source": "userdata_email", "type": "parquet", **e} for e in errs])
             except Exception as exc:
                 errors.append({"source": "userdata_email", "type": "parquet", "error": str(exc)})
 
@@ -1102,18 +1225,18 @@ async def db_lookup_all(value: str, x_api_key: str | None = Header(default=None)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Lookup failed: {exc}")
 
-    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     by_source = {}
     for row in rows:
         src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
         by_source.setdefault(src, []).append(row)
 
+    search_type = "email" if is_email else ("aadhar_or_phone" if is_aadhar else ("phone" if is_digits else "text"))
     return {
         "status": "success" if rows else "not_found",
         "success": bool(rows),
         "message": "Records found" if rows else "No records found",
         "count": len(rows),
-        "search_type": "email" if is_email else ("aadhar_or_phone" if is_aadhar else ("phone" if is_digits else "text")),
+        "search_type": search_type,
         "sources": {s: len(r) for s, r in by_source.items()},
         "errors": errors,
         "stats": stats_all,
@@ -1153,7 +1276,7 @@ footer{{margin-top:18px;color:#8297b3;font-size:13px}}
 <div class="row" style="margin-bottom:10px"><input id="anySearch" placeholder="Phone / Aadhar / Email / ID"><button onclick="lookupAll()">Search All</button></div>
 <div class="row" style="margin-bottom:10px"><input id="numSearch" placeholder="Mobile number (SQLite + parquet phone)"><button onclick="lookupNumber()">Find by Number</button></div>
 <div class="row" style="margin-bottom:10px"><input id="aadharSearch" placeholder="Aadhar number (parquet)"><button onclick="lookupAadhar()">Find by Aadhar</button></div>
-<div class="row" style="margin-bottom:10px"><input id="emailSearch" placeholder="Email (parquet)"><button onclick="lookupEmail()">Find by Email</button></div>
+<div class="row" style="margin-bottom:10px"><input id="emailSearch" placeholder="Email (SQLite + parquet)"><button onclick="lookupEmail()">Find by Email</button></div>
 <div class="row"><input id="idSearch" placeholder="ID (SQLite)"><button onclick="lookupId()">Find by ID</button></div>
 <pre id="lookupResult" style="margin-top:12px;display:none"></pre>
 </section>
