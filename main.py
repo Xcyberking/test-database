@@ -10,12 +10,6 @@ from collections import OrderedDict
 from datetime import datetime, timezone
 
 import boto3
-import sys
-import os
-
-# Ensure docs schema generation doesn't crash on union types
-if sys.version_info < (3, 10):
-    raise RuntimeError("Python 3.10+ required")
 from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import FastAPI, Header, HTTPException
@@ -31,7 +25,6 @@ app = FastAPI(
     openapi_url="/openapi.json",
     docs_url="/docs",
     redoc_url="/redoc",
-)
 )
 
 # ─── CONFIG ───
