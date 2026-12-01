@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: indaindb-api
+    runtime: python
+    plan: free
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: HF_S3_ENDPOINT
+        value: https://anandsinghsarkar.s3.hf.co
+      - key: HF_BUCKET_NAME
+        value: Indaindb
+      - key: HF_OBJECT_KEY
+        value: users_data.db
+      - key: AWS_ACCESS_KEY_ID
+        sync: false
+      - key: AWS_SECRET_ACCESS_KEY
+        sync: false
+      - key: API_KEY
+        generateValue: true
+      - key: PYTHON_VERSION
+        value: 3.12.7
