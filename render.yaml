@@ -1,16 +1,18 @@
 services:
   - type: web
-    name: indaindb-api
+    name: allindiadb-api
     runtime: python
     plan: free
-    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    buildCommand: pip install --upgrade pip setuptools wheel && pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /health
     envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
       - key: HF_S3_ENDPOINT
         value: https://anandsinghsarkar.s3.hf.co
       - key: HF_BUCKET_NAME
-        value: Indaindb
+        value: allindiadb
       - key: HF_OBJECT_KEY
         value: users_data.db
       - key: AWS_ACCESS_KEY_ID
@@ -19,5 +21,24 @@ services:
         sync: false
       - key: API_KEY
         generateValue: true
-      - key: PYTHON_VERSION
-        value: 3.12.7
+      - key: PING_INTERVAL_SECONDS
+        value: "600"
+      - key: PING_STARTUP_DELAY
+        value: "20"
+      - key: PARALLEL_PAGE_WORKERS
+        value: "8"
+      - key: RESPONSE_CACHE_TTL
+        value: "300"
+      - key: PAGE_CACHE_LIMIT
+        value: "4096"
+
+  - type: cron
+    name: indaindb-keepalive
+    runtime: docker
+    plan: free
+    schedule: "*/10 * * * *"
+    dockerCommand: >
+      sh -c 'curl -fsS -m 15 "$SELF_PING_URL/health" || exit 1'
+    envVars:
+      - key: SELF_PING_URL
+        value: https://test-database-dc4y.onrender.com/
