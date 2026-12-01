@@ -21,7 +21,7 @@ logging.basicConfig(level=logging.INFO)
 app = FastAPI(
     title="AllIndiaDB Bucket API",
     description="Private, read-only multi-source lookup API (SQLite + Parquet) for a Hugging Face Storage Bucket.",
-    version="2.1.1",
+    version="3.0.0",
 )
 
 # ─── CONFIG ───
@@ -31,7 +31,7 @@ ACCESS_KEY = os.getenv("AWS_ACCESS_KEY_ID")
 SECRET_KEY = os.getenv("AWS_SECRET_ACCESS_KEY")
 API_KEY = os.getenv("API_KEY")
 
-# ─── SQLITE DATABASES (icmr.db removed) ───
+# ─── SQLITE DATABASES ───
 SQLITE_DATABASES = {
     "users_data.db": {
         "object_key": os.getenv("HF_OBJECT_USERS", "users_data.db"),
@@ -54,7 +54,7 @@ PARQUET_DATASETS = {
             "idx_aadhar.3.parquet", "idx_aadhar.4.parquet",
             "idx_aadhar.5.parquet", "idx_aadhar.6.parquet",
         ],
-        "search_columns": ["aadhar", "aadhaar", "aadhar_number", "aadhaar_number", "uid", "uidai"],
+        "search_columns": ["aadhar", "aadhaar", "aadhar_number", "aadhaar_number", "uid", "uidai", "id"],
     },
     "idx_phone": {
         "keys": [
@@ -63,11 +63,11 @@ PARQUET_DATASETS = {
             "idx_phone.4.parquet", "idx_phone.5.parquet",
             "idx_phone.6.parquet",
         ],
-        "search_columns": ["phone", "mobile", "mobile_number", "phone_number", "number", "contact"],
+        "search_columns": ["phone", "mobile", "mobile_number", "phone_number", "number", "contact", "id"],
     },
     "userdata_email": {
         "keys": ["userdata.email.parquet"],
-        "search_columns": ["email", "email_address", "mail", "email_id"],
+        "search_columns": ["email", "email_address", "mail", "email_id", "id"],
     },
 }
 
@@ -82,7 +82,7 @@ def require_api_key(value: str | None):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
-# ─── S3 CLIENT (fixed: removed unsupported checksum params) ───
+# ─── S3 CLIENT ───
 def s3_client():
     if not ACCESS_KEY or not SECRET_KEY:
         raise HTTPException(status_code=503, detail="Storage credentials are not configured")
@@ -678,13 +678,69 @@ def _parquet_file_info(fs, object_key: str, client=None):
     return info
 
 
+# ─── UNIVERSAL LOOKUP — search everything ───
+def _universal_lookup(client, fs, target: str):
+    """
+    Search target in EVERY source:
+      - SQLite: by number (if numeric), by id (if numeric or matches)
+      - Parquet: idx_phone, idx_aadhar, userdata_email — all string columns
+    Returns (rows, errors, stats_all)
+    """
+    results = []
+    errors = []
+    stats_all = {}
+
+    is_digits = target.isdigit()
+    tasks = []
+
+    # 1. SQLite by number (agar numeric hai)
+    if is_digits:
+        for name, cfg in SQLITE_DATABASES.items():
+            tasks.append(("sqlite_num", name, _lookup_by_number_in_db, client, name, cfg, target))
+
+    # 2. SQLite by id (agar numeric hai ya id column match)
+    for name, cfg in SQLITE_DATABASES.items():
+        tasks.append(("sqlite_id", name, _lookup_by_id_in_db, client, name, cfg, target))
+
+    # 3. Parquet: har dataset independently
+    for ds_name, ds_cfg in PARQUET_DATASETS.items():
+        tasks.append(("parquet", ds_name, _lookup_in_parquet_dataset, fs, ds_name, ds_cfg, target))
+
+    # run all in parallel
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks) or 1) as pool:
+        future_map = {}
+        for kind, name, fn, *args in tasks:
+            fut = pool.submit(fn, *args)
+            future_map[fut] = (kind, name)
+
+        for fut in concurrent.futures.as_completed(future_map):
+            kind, name = future_map[fut]
+            key = f"{kind}:{name}" if kind != "parquet" else name
+            try:
+                res = fut.result()
+                if kind.startswith("sqlite"):
+                    rows, stats = res
+                    results.extend(rows)
+                    stats_all[key] = stats
+                else:
+                    rows, stats, errs = res
+                    results.extend(rows)
+                    stats_all[key] = stats
+                    if errs:
+                        errors.extend([{"source": key, "type": "parquet", **e} for e in errs])
+            except Exception as exc:
+                errors.append({"source": key, "type": kind, "error": str(exc)})
+
+    return results, errors, stats_all
+
+
 # ─── ROUTES ───
 @app.get("/")
 def home():
     return {
         "name": "AllIndiaDB Bucket API",
-        "version": "2.1.1",
-        "mode": "multi-source: SQLite + Parquet, indexed lookup",
+        "version": "3.0.0",
+        "mode": "universal multi-source lookup — searches everything",
         "bucket": BUCKET_NAME,
         "sqlite_databases": list(SQLITE_DATABASES.keys()),
         "parquet_datasets": {k: v["keys"] for k, v in PARQUET_DATASETS.items()},
@@ -692,11 +748,11 @@ def home():
             "dashboard": "/dashboard",
             "docs": "/docs",
             "health": "/health",
-            "lookup_phone": "/db/lookup?number=9876543210",
-            "lookup_id": "/db/lookup-id?id=12345",
-            "lookup_aadhar": "/db/lookup-aadhar?aadhar=123412341234",
-            "lookup_email": "/db/lookup-email?email=x@y.com",
-            "lookup_all": "/db/lookup-all?value=X",
+            "lookup_all": "/db/lookup-all?value=X  (searches EVERYTHING — phone, id, aadhar, email, text)",
+            "lookup_phone": "/db/lookup?number=9876543210  (SQLite only)",
+            "lookup_id": "/db/lookup-id?id=12345  (SQLite only)",
+            "lookup_aadhar": "/db/lookup-aadhar?aadhar=123412341234  (parquet only)",
+            "lookup_email": "/db/lookup-email?email=x@y.com  (parquet only)",
             "parquet_list": "/db/parquet/list",
         },
         "auth": "All /db/* endpoints require X-API-Key header",
@@ -814,7 +870,6 @@ def db_monitor(x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail="Monitoring failed")
 
 
-# ─── PARQUET LIST ───
 @app.get("/db/parquet/list")
 def parquet_list(x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
@@ -865,7 +920,6 @@ async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
     try:
         rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync_worker)
     except Exception as exc:
-        logger.exception("lookup crashed")
         raise HTTPException(status_code=502, detail=f"Lookup failed: {exc}")
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
@@ -942,8 +996,8 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
 async def db_lookup_aadhar(aadhar: str, x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
     target = re.sub(r"\s+", "", aadhar.strip())
-    if not target or not target.isdigit() or not (8 <= len(target) <= 16):
-        raise HTTPException(status_code=400, detail="Aadhar must be 8-16 digits")
+    if not target or len(target) > 16:
+        raise HTTPException(status_code=400, detail="Enter a valid Aadhar/ID value")
 
     started = time.perf_counter()
 
@@ -976,8 +1030,8 @@ async def db_lookup_aadhar(aadhar: str, x_api_key: str | None = Header(default=N
 async def db_lookup_email(email: str, x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
     target = email.strip().lower()
-    if not target or "@" not in target or len(target) > 254:
-        raise HTTPException(status_code=400, detail="Enter a valid email address")
+    if not target or len(target) > 254:
+        raise HTTPException(status_code=400, detail="Enter a valid email or value")
 
     started = time.perf_counter()
 
@@ -1005,89 +1059,49 @@ async def db_lookup_email(email: str, x_api_key: str | None = Header(default=Non
     }
 
 
-# ─── LOOKUP-ALL ───
+# ─── LOOKUP-ALL — searches EVERYTHING ───
 @app.get("/db/lookup-all")
 async def db_lookup_all(value: str, x_api_key: str | None = Header(default=None)):
+    """
+    Universal lookup — searches target in EVERY source:
+      - SQLite users_data.db + users1_data.db (by number AND by id)
+      - Parquet idx_phone.*.parquet
+      - Parquet idx_aadhar.*.parquet
+      - Parquet userdata.email.parquet
+    Works for phone numbers, IDs, aadhar numbers, emails, and any text.
+    """
     require_api_key(x_api_key)
     target = value.strip()
     if not target or len(target) > 254:
         raise HTTPException(status_code=400, detail="Invalid search value")
-
-    is_digits = target.isdigit()
-    is_email = "@" in target
-    is_aadhar = is_digits and 8 <= len(target) <= 16
 
     started = time.perf_counter()
 
     def _sync_worker():
         client = s3_client()
         fs = _s3fs_filesystem()
-        results, errors, stats_all = [], [], {}
-
-        if is_email:
-            try:
-                rows, stats, errs = _lookup_in_parquet_dataset(
-                    fs, "userdata_email", PARQUET_DATASETS["userdata_email"], target.lower())
-                results.extend(rows)
-                stats_all["userdata_email"] = stats
-                if errs:
-                    errors.extend([{"source": "userdata_email", "type": "parquet", **e} for e in errs])
-            except Exception as exc:
-                errors.append({"source": "userdata_email", "type": "parquet", "error": str(exc)})
-
-        elif is_digits:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES) + 2) as pool:
-                futures = {}
-                for name, cfg in SQLITE_DATABASES.items():
-                    futures[pool.submit(_lookup_by_number_in_db, client, name, cfg, target)] = ("sqlite", name)
-                futures[pool.submit(_lookup_in_parquet_dataset, fs, "idx_phone",
-                                    PARQUET_DATASETS["idx_phone"], target)] = ("parquet", "idx_phone")
-                if is_aadhar:
-                    futures[pool.submit(_lookup_in_parquet_dataset, fs, "idx_aadhar",
-                                        PARQUET_DATASETS["idx_aadhar"], target)] = ("parquet", "idx_aadhar")
-                for fut in concurrent.futures.as_completed(futures):
-                    kind, name = futures[fut]
-                    try:
-                        res = fut.result()
-                        if kind == "sqlite":
-                            rows, stats = res
-                            results.extend(rows); stats_all[name] = stats
-                        else:
-                            rows, stats, errs = res
-                            results.extend(rows); stats_all[name] = stats
-                            if errs:
-                                errors.extend([{"source": name, "type": "parquet", **e} for e in errs])
-                    except Exception as exc:
-                        errors.append({"source": name, "type": kind, "error": str(exc)})
-        else:
-            try:
-                rows, stats, errs = _lookup_in_parquet_dataset(
-                    fs, "userdata_email", PARQUET_DATASETS["userdata_email"], target)
-                results.extend(rows); stats_all["userdata_email"] = stats
-            except Exception as exc:
-                errors.append({"source": "userdata_email", "type": "parquet", "error": str(exc)})
-
-        return results, errors, stats_all
+        return _universal_lookup(client, fs, target)
 
     try:
         rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync_worker)
     except Exception as exc:
+        logger.exception("universal lookup crashed")
         raise HTTPException(status_code=502, detail=f"Lookup failed: {exc}")
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    logger.info("lookup-all target=%s* rows=%d errors=%d latency=%sms",
+                target[:3], len(rows), len(errors), elapsed_ms)
+
     by_source = {}
     for row in rows:
         src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
         by_source.setdefault(src, []).append(row)
-
-    detected = "email" if is_email else ("aadhar_or_phone" if is_aadhar else ("phone" if is_digits else "text"))
 
     return {
         "status": "success" if rows else "not_found",
         "success": bool(rows),
         "message": "Records found successfully" if rows else "No records found",
         "count": len(rows),
-        "search_type": detected,
         "search_value": target,
         "sources": {s: len(r) for s, r in by_source.items()},
         "errors": errors,
@@ -1097,7 +1111,7 @@ async def db_lookup_all(value: str, x_api_key: str | None = Header(default=None)
     }
 
 
-# ─── DASHBOARD ───
+# ─── DASHBOARD — one input, searches everything ───
 @app.get("/dashboard", response_class=HTMLResponse)
 def dashboard():
     sqlite_list = ", ".join(SQLITE_DATABASES.keys())
@@ -1106,14 +1120,16 @@ def dashboard():
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AllIndiaDB Monitor</title><style>
 *{{box-sizing:border-box}}body{{margin:0;background:#07111f;color:#eaf2ff;font:15px system-ui,sans-serif}}
-main{{max-width:960px;margin:32px auto;padding:18px}}.top{{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}}
+main{{max-width:1000px;margin:32px auto;padding:18px}}.top{{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}}
 h1{{margin:0;font-size:25px}}.muted{{color:#9db0c9}}.panel,.card{{background:#101f33;border:1px solid #263b56;border-radius:16px;padding:18px}}
-.panel{{margin:20px 0}}.row{{display:flex;gap:10px;flex-wrap:wrap}}input{{flex:1;min-width:190px;background:#07111f;color:white;border:1px solid #36506e;border-radius:10px;padding:12px}}
-button{{background:#2385f5;color:white;border:0;border-radius:10px;padding:12px 17px;font-weight:700;cursor:pointer}}
+.panel{{margin:20px 0}}.row{{display:flex;gap:10px;flex-wrap:wrap}}input{{flex:1;min-width:220px;background:#07111f;color:white;border:1px solid #36506e;border-radius:10px;padding:14px;font-size:15px}}
+button{{background:#2385f5;color:white;border:0;border-radius:10px;padding:14px 20px;font-weight:700;cursor:pointer;font-size:15px}}
+button:disabled{{opacity:0.5;cursor:not-allowed}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}}.label{{color:#9db0c9;font-size:13px}}.value{{font-size:22px;font-weight:700;margin-top:8px;overflow-wrap:anywhere}}
 #message{{margin-top:12px;color:#9db0c9}}.ok{{color:#54e0a0}}.bad{{color:#ff8585}}
-pre{{background:#07111f;border:1px solid #263b56;border-radius:10px;padding:12px;overflow:auto;max-height:500px;font-size:12px}}
+pre{{background:#07111f;border:1px solid #263b56;border-radius:10px;padding:12px;overflow:auto;max-height:600px;font-size:12px;white-space:pre-wrap;word-break:break-word}}
 footer{{margin-top:18px;color:#8297b3;font-size:13px}}
+.search-big{{font-size:16px;padding:16px}}
 </style></head><body><main><div class="top"><div><h1>AllIndiaDB Monitor</h1><div class="muted">SQLite: {sqlite_list}<br>Parquet: {parquet_list}</div></div><button onclick="checkNow()">Refresh status</button></div>
 <section class="panel"><div class="row"><input id="key" type="password" placeholder="Enter API key (kept only in this tab)"><button onclick="saveKey()">Connect</button></div><div id="message">Enter your API key to check storage status.</div></section>
 <section class="grid">
@@ -1125,14 +1141,9 @@ footer{{margin-top:18px;color:#8297b3;font-size:13px}}
 <div class="card"><div class="label">Last checked</div><div class="value" id="checked">—</div></div>
 </section>
 <section class="panel">
-<div class="label" style="margin-bottom:10px">Unified Lookup (auto-detect)</div>
-<div class="row" style="margin-bottom:14px"><input id="anySearch" placeholder="Phone / Aadhar / Email / Text"><button onclick="lookupAll()">Search All</button></div>
-<div class="label" style="margin-bottom:10px">Direct Lookups</div>
-<div class="row" style="margin-bottom:10px"><input id="numSearch" placeholder="Mobile number (SQLite)"><button onclick="lookupNumber()">Find by Number</button></div>
-<div class="row" style="margin-bottom:10px"><input id="idSearch" placeholder="ID (SQLite)"><button onclick="lookupId()">Find by ID</button></div>
-<div class="row" style="margin-bottom:10px"><input id="aadharSearch" placeholder="Aadhar (8-16 digits, parquet)"><button onclick="lookupAadhar()">Find by Aadhar</button></div>
-<div class="row"><input id="emailSearch" placeholder="Email (parquet)"><button onclick="lookupEmail()">Find by Email</button></div>
-<pre id="lookupResult" style="margin-top:12px;display:none"></pre>
+<div class="label" style="margin-bottom:10px">🔍 Universal Search — phone, ID, Aadhar, Email, or any text</div>
+<div class="row"><input id="anySearch" class="search-big" placeholder="Search anything — number, ID, aadhar, email, name..."><button onclick="lookupAll()" id="searchBtn">Search Everything</button></div>
+<pre id="lookupResult" style="margin-top:14px;display:none"></pre>
 </section>
 <footer>Read-only. SQLite = indexed page range reads. Parquet = footer + row-group reads via s3fs.</footer></main>
 <script>
@@ -1151,13 +1162,16 @@ document.getElementById('checked').textContent=d.checked_at?new Date(d.checked_a
 msg(d.object_found?'Storage healthy.':'Response: '+(d.provider_code||'unknown'),!!d.object_found);
 }}catch(e){{msg(e.message,false);document.getElementById('connection').textContent='Check failed';document.getElementById('connection').className='value bad'}}}}
 function show(d){{const el=document.getElementById('lookupResult');el.style.display='block';el.textContent=JSON.stringify(d,null,2)}}
-async function call(url){{const k=sessionStorage.getItem('allindiadb_api_key');if(!k){{msg('API key required',false);return}}
-try{{const r=await fetch(url,{{headers:{{'X-API-Key':k}}}});const d=await r.json();show(d)}}catch(e){{show({{error:e.message}})}}}}
-function lookupAll(){{const v=document.getElementById('anySearch').value.trim();if(!v)return;call('/db/lookup-all?value='+encodeURIComponent(v))}}
-function lookupNumber(){{const v=document.getElementById('numSearch').value.trim();if(!v)return;call('/db/lookup?number='+encodeURIComponent(v))}}
-function lookupId(){{const v=document.getElementById('idSearch').value.trim();if(!v)return;call('/db/lookup-id?id='+encodeURIComponent(v))}}
-function lookupAadhar(){{const v=document.getElementById('aadharSearch').value.trim();if(!v)return;call('/db/lookup-aadhar?aadhar='+encodeURIComponent(v))}}
-function lookupEmail(){{const v=document.getElementById('emailSearch').value.trim();if(!v)return;call('/db/lookup-email?email='+encodeURIComponent(v))}}
+async function lookupAll(){{const v=document.getElementById('anySearch').value.trim();const k=sessionStorage.getItem('allindiadb_api_key');
+if(!v){{msg('Enter a value to search.',false);return}}
+if(!k){{msg('Enter API key first.',false);return}}
+const btn=document.getElementById('searchBtn');btn.disabled=true;btn.textContent='Searching...';
+const el=document.getElementById('lookupResult');el.style.display='block';el.textContent='Searching across all sources...';
+try{{const r=await fetch('/db/lookup-all?value='+encodeURIComponent(v),{{headers:{{'X-API-Key':k}}}});const d=await r.json();el.textContent=JSON.stringify(d,null,2);
+}}catch(e){{el.textContent='Error: '+e.message}}
+btn.disabled=false;btn.textContent='Search Everything';
+}}
+document.getElementById('anySearch').addEventListener('keypress',function(e){{if(e.key==='Enter')lookupAll()}});
 document.getElementById('key').value=sessionStorage.getItem('allindiadb_api_key')||'';
 </script></body></html>""")
 
