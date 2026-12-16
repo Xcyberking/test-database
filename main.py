@@ -20,8 +20,8 @@ logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(
     title="AllIndiaDB Bucket API",
-    description="Private, read-only multi-source lookup API (SQLite + Parquet) — unified id lookup, fast parallel.",
-    version="3.2.0",
+    description="Private, read-only multi-source lookup API (SQLite + Parquet) — unified id/aadhar, fast parallel, aadhar→full records.",
+    version="3.4.0",
 )
 
 # ─── CONFIG ───
@@ -71,19 +71,18 @@ PARQUET_DATASETS = {
 
 OBJECT_KEY = os.getenv("HF_OBJECT_KEY", SQLITE_DATABASES["users_data.db"]["object_key"])
 
-# tunables
 ALT_FIELD_NAMES = ("alternate", "alt_number", "alternate_number", "alt_mobile", "alt")
 ID_FIELD_NAMES = ("id", "aadhar", "aadhaar", "id_number", "aadhar_number", "aadhaar_number", "uid", "uidai", "uid_number")
 ID_COLUMN_CANDIDATES = {"id", "aadhar", "aadhaar", "id_number", "aadhar_number", "aadhaar_number", "uid", "uidai"}
+PHONE_FIELD_NAMES = ("mobile", "mobile_number", "phone", "phone_number", "number", "contact", "test_number")
 
 MAX_RESOLVE_DEPTH = 5
 MAX_ROWS_PER_LOOKUP = 200
-LOOKUP_WORKERS = 16          # was 8 — faster
+LOOKUP_WORKERS = 16
 PAGE_CACHE_TTL = 300
-PAGE_CACHE_LIMIT = 2048       # was 1024
+PAGE_CACHE_LIMIT = 2048
 
 
-# ─── AUTH ───
 def require_api_key(value: str | None):
     if not API_KEY:
         raise HTTPException(status_code=503, detail="API_KEY is not configured")
@@ -91,7 +90,6 @@ def require_api_key(value: str | None):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
-# ─── S3 CLIENT ───
 def s3_client():
     if not ACCESS_KEY or not SECRET_KEY:
         raise HTTPException(status_code=503, detail="Storage credentials are not configured")
@@ -133,7 +131,6 @@ def read_object_metadata(object_key: str | None = None):
     }
 
 
-# ─── SQLITE CORE ───
 def _sqlite_varint(data: bytes, offset: int):
     value = 0
     for i in range(9):
@@ -514,7 +511,6 @@ def _extract_id_value(row: dict) -> tuple[str | None, str | None]:
     return None, None
 
 
-# ─── SQLITE LOOKUP CORE ───
 def _lookup_rows_by_index(client, object_key: str, index_root: int, table_root: int,
                           column_names: list, target: str, stats: dict,
                           source_meta: dict):
@@ -608,7 +604,6 @@ def _alt_chain_in_ctx(client, ctx: dict, target: str, stats: dict,
     if visit_key in visited or depth > MAX_RESOLVE_DEPTH:
         return []
     visited.add(visit_key)
-
     rows = _primary_lookup_in_ctx(client, ctx, target, stats)
     if ctx["index_root"] is not None:
         for _col, obj in ctx["alt_indexes"]:
@@ -623,7 +618,6 @@ def _alt_chain_in_ctx(client, ctx: dict, target: str, stats: dict,
                 continue
     if len(rows) > MAX_ROWS_PER_LOOKUP:
         rows = rows[:MAX_ROWS_PER_LOOKUP]
-
     for row in rows:
         alt = _extract_alternate_number(row)
         if alt and alt != target:
@@ -640,7 +634,6 @@ def _full_resolve_in_ctx(client, ctx: dict, target: str, stats: dict,
     if visit_key in visited or depth > MAX_RESOLVE_DEPTH:
         return []
     visited.add(visit_key)
-
     rows = _primary_lookup_in_ctx(client, ctx, target, stats)
     if ctx["index_root"] is not None:
         for _col, obj in ctx["alt_indexes"]:
@@ -655,7 +648,6 @@ def _full_resolve_in_ctx(client, ctx: dict, target: str, stats: dict,
                 continue
     if len(rows) > MAX_ROWS_PER_LOOKUP:
         rows = rows[:MAX_ROWS_PER_LOOKUP]
-
     for row in rows:
         alt = _extract_alternate_number(row)
         if alt and alt != target:
@@ -678,7 +670,7 @@ def _full_resolve_in_ctx(client, ctx: dict, target: str, stats: dict,
     return rows
 
 
-# ─── PARQUET HELPERS (FAST: column pruning + pushdown filter) ───
+# ─── PARQUET ───
 _S3FS_INSTANCE = None
 _S3FS_LOCK = threading.Lock()
 
@@ -700,19 +692,7 @@ def _s3fs_filesystem():
     return _S3FS_INSTANCE
 
 
-def _read_parquet_schema(fs, object_key: str):
-    import pyarrow.parquet as pq
-    path = f"{BUCKET_NAME}/{object_key}"
-    with fs.open(path, "rb") as f:
-        pf = pq.ParquetFile(f)
-        return pf.schema_arrow, pf.metadata.num_rows
-
-
 def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: list[str]):
-    """
-    FAST parquet search: read schema first, then use column pruning + pushdown filter.
-    Only reads the matching row-groups & columns — much faster than full table read.
-    """
     import pyarrow.parquet as pq
     import pyarrow.compute as pc
     import pyarrow as pa
@@ -722,8 +702,6 @@ def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: 
         pf = pq.ParquetFile(f)
         schema_names = [field.name for field in pf.schema_arrow]
         schema_names_lower = {c.lower(): c for c in schema_names}
-
-        # find candidate string columns that match search_columns (or all string cols)
         matched = [schema_names_lower[sc.lower()] for sc in search_columns if sc.lower() in schema_names_lower]
         if not matched:
             matched = [c for c in schema_names
@@ -731,15 +709,10 @@ def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: 
                        or pa.types.is_large_string(pf.schema_arrow.field(c).type)]
         if not matched:
             return []
-
-        # pushdown filter: OR across matched columns
-        filters = []
-        for col in matched:
-            filters.append((col, "==", target))
+        filters = [(col, "==", target) for col in matched]
         try:
             table = pf.read(filters=filters)
         except Exception:
-            # pushdown unsupported for this dtype → fallback
             table = pf.read(columns=matched)
             mask = None
             for col in matched:
@@ -757,7 +730,6 @@ def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: 
 
 
 def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, target: str):
-    """Parallel across files — each file searched independently with fast pushdown."""
     keys = dataset_config["keys"]
     stats = {"files_read": 0, "rows_matched": 0, "dataset": dataset_name, "files_total": len(keys)}
     rows = []
@@ -785,7 +757,6 @@ def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, targ
                 r["source_type"] = "parquet"
             rows.extend(matched)
             stats["rows_matched"] += len(matched)
-
     return rows, stats, errors
 
 
@@ -795,12 +766,8 @@ def _parquet_file_info(fs, object_key: str, client=None):
     with fs.open(path, "rb") as f:
         pf = pq.ParquetFile(f)
         schema = [{"name": field.name, "type": str(field.type)} for field in pf.schema_arrow]
-        info = {
-            "key": object_key,
-            "num_rows": pf.metadata.num_rows,
-            "num_row_groups": pf.metadata.num_row_groups,
-            "columns": schema,
-        }
+        info = {"key": object_key, "num_rows": pf.metadata.num_rows,
+                "num_row_groups": pf.metadata.num_row_groups, "columns": schema}
     if client is not None:
         try:
             head = client.head_object(Bucket=BUCKET_NAME, Key=object_key)
@@ -812,15 +779,8 @@ def _parquet_file_info(fs, object_key: str, client=None):
     return info
 
 
-# ─── SQLITE + PARQUET UNIFIED ID LOOKUP ───
 def _lookup_id_everywhere(client, fs, target: str):
-    """
-    Unified id lookup: searches SQLite (both DBs, id/aadhar columns + alternate chain)
-    AND Parquet idx_aadhar dataset — all in parallel.
-    """
-    results = []
-    errors = []
-    stats_all = {}
+    results, errors, stats_all = [], [], {}
 
     def _sqlite_worker(name, cfg):
         try:
@@ -847,7 +807,6 @@ def _lookup_id_everywhere(client, fs, target: str):
         futs = {}
         for name, cfg in SQLITE_DATABASES.items():
             futs[pool.submit(_sqlite_worker, name, cfg)] = ("sqlite", name)
-        # Parquet aadhar dataset only (idx_aadhar)
         if "idx_aadhar" in PARQUET_DATASETS:
             futs[pool.submit(_parquet_worker, "idx_aadhar", PARQUET_DATASETS["idx_aadhar"])] = ("parquet", "idx_aadhar")
 
@@ -870,7 +829,6 @@ def _lookup_id_everywhere(client, fs, target: str):
                         errors.extend([{"source": key, "type": "parquet", **e} for e in errs])
             except Exception as exc:
                 errors.append({"source": key, "type": kind, "error": str(exc)})
-
     return results, errors, stats_all
 
 
@@ -879,8 +837,8 @@ def _lookup_id_everywhere(client, fs, target: str):
 def home():
     return {
         "name": "AllIndiaDB Bucket API",
-        "version": "3.2.0",
-        "mode": "multi-source lookup (SQLite + Parquet) — unified id/aadhar, fast parallel",
+        "version": "3.4.0",
+        "mode": "multi-source lookup (SQLite + Parquet) — unified id/aadhar, fast parallel, aadhar→full records",
         "bucket": BUCKET_NAME,
         "sqlite_databases": list(SQLITE_DATABASES.keys()),
         "parquet_datasets": {k: v["keys"] for k, v in PARQUET_DATASETS.items()},
@@ -890,6 +848,7 @@ def home():
             "lookup_alt": "/db/lookup-alt?number=9876543210  (SQLite primary + alternate chain)",
             "lookup_alt_only": "/db/lookup-alt-only?number=9876543211  (alternate column only)",
             "lookup_id": "/db/lookup-id?id=123456789012  (UNIFIED — SQLite + Parquet aadhar/id)",
+            "lookup_aadhar_records": "/db/lookup-aadhar-records?aadhar=123456789012  (ALL records linked to this aadhar — full data)",
             "lookup_full": "/db/lookup-full?number=9876543210  (SQLite full recursive — SLOW)",
             "lookup_all": "/db/lookup-all?value=X  (EVERYTHING — SQLite + Parquet)",
             "parquet_list": "/db/parquet/list",
@@ -901,8 +860,7 @@ def home():
 @app.get("/health")
 def health():
     return {
-        "status": "ok",
-        "bucket": BUCKET_NAME,
+        "status": "ok", "bucket": BUCKET_NAME,
         "sqlite_databases": list(SQLITE_DATABASES.keys()),
         "parquet_datasets": list(PARQUET_DATASETS.keys()),
         "checked_at": datetime.now(timezone.utc).isoformat(),
@@ -1029,10 +987,9 @@ def parquet_list(x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail=f"Parquet listing failed: {exc}")
 
 
-# ─── FAST PRIMARY SQLITE ───
+# ─── FAST PRIMARY ───
 @app.get("/db/lookup")
 async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
-    """FAST: SQLite primary mobile index only."""
     require_api_key(x_api_key)
     target = number.strip()
     if not target or len(target) > 32 or not target.isdigit():
@@ -1082,7 +1039,7 @@ async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
     }
 
 
-# ─── ALTERNATE CHAIN ───
+# ─── ALT CHAIN ───
 @app.get("/db/lookup-alt")
 async def db_lookup_alt(number: str, x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
@@ -1134,7 +1091,7 @@ async def db_lookup_alt(number: str, x_api_key: str | None = Header(default=None
     }
 
 
-# ─── ALT-COLUMN ONLY ───
+# ─── ALT-ONLY ───
 @app.get("/db/lookup-alt-only")
 async def db_lookup_alt_only(number: str, x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
@@ -1186,13 +1143,9 @@ async def db_lookup_alt_only(number: str, x_api_key: str | None = Header(default
     }
 
 
-# ─── UNIFIED ID LOOKUP (SQLite + Parquet) ───
+# ─── UNIFIED ID/AADHAR LOOKUP ───
 @app.get("/db/lookup-id")
 async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
-    """
-    UNIFIED: searches id/aadhar across SQLite (both DBs, id index + alternate chain)
-    AND Parquet (idx_aadhar dataset). All parallel.
-    """
     require_api_key(x_api_key)
     target = re.sub(r"\s+", "", id.strip())
     if not target or len(target) > 32:
@@ -1210,8 +1163,6 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail=f"ID lookup failed: {exc}")
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    logger.info("lookup-id target=%s* rows=%d errors=%d latency=%sms",
-                target[:3], len(rows), len(errors), elapsed_ms)
     by_source = {}
     for row in rows:
         src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
@@ -1220,15 +1171,110 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
         "status": "success" if rows else "not_found",
         "success": bool(rows),
         "message": "Records found (SQLite + Parquet aadhar)" if rows else "No records found",
-        "count": len(rows),
-        "search_value": target,
+        "count": len(rows), "search_value": target,
         "sources": {s: len(r) for s, r in by_source.items()},
         "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
         "data": rows,
     }
 
 
-# ─── FULL RECURSIVE SQLITE ───
+# ─── NEW: AADHAR → ALL LINKED FULL RECORDS ───
+@app.get("/db/lookup-aadhar-records")
+async def db_lookup_aadhar_records(aadhar: str, x_api_key: str | None = Header(default=None)):
+    """
+    Search an Aadhar/ID and return ALL linked records with FULL data (number + name + address + everything).
+    - SQLite: both DBs, id/aadhar column lookup → full row
+    - Parquet: idx_aadhar dataset → full row
+    All parallel.
+    """
+    require_api_key(x_api_key)
+    target = re.sub(r"\s+", "", aadhar.strip())
+    if not target or len(target) > 32:
+        raise HTTPException(status_code=400, detail="Enter a valid Aadhar/ID up to 32 characters")
+    started = time.perf_counter()
+
+    def _sync():
+        client = s3_client()
+        fs = _s3fs_filesystem()
+        results, errors, stats_all = [], [], {}
+
+        def _sqlite_worker(name, cfg):
+            try:
+                ctx = _db_context(client, name, cfg)
+                stats = {"remote_page_reads": 0, "cache_hits": 0, "db": name}
+                # id/aadhar column lookup — full rows
+                rows = _lookup_by_id_in_db_ctx(client, ctx, target, stats)
+                # also try direct alt chain for any alternate present
+                for row in rows:
+                    alt = _extract_alternate_number(row)
+                    if alt:
+                        row["alt_number"] = alt
+                        row["alt_data"] = _alt_chain_in_ctx(client, ctx, alt, stats)
+                return rows, stats, None
+            except Exception as exc:
+                return [], {}, {"source": name, "type": "sqlite", "error": str(exc)}
+
+        def _parquet_worker(ds_name, ds_cfg):
+            try:
+                rows, stats, errs = _lookup_in_parquet_dataset(fs, ds_name, ds_cfg, target)
+                return rows, stats, errs
+            except Exception as exc:
+                return [], {}, [{"error": str(exc)}]
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(SQLITE_DATABASES) + 1
+        ) as pool:
+            futs = {}
+            for name, cfg in SQLITE_DATABASES.items():
+                futs[pool.submit(_sqlite_worker, name, cfg)] = ("sqlite", name)
+            if "idx_aadhar" in PARQUET_DATASETS:
+                futs[pool.submit(_parquet_worker, "idx_aadhar", PARQUET_DATASETS["idx_aadhar"])] = ("parquet", "idx_aadhar")
+
+            for fut in concurrent.futures.as_completed(futs):
+                kind, name = futs[fut]
+                key = f"{kind}:{name}"
+                try:
+                    if kind == "sqlite":
+                        rows, stats, err = fut.result()
+                        if err:
+                            errors.append(err)
+                        else:
+                            results.extend(rows)
+                            stats_all[key] = stats
+                    else:
+                        rows, stats, errs = fut.result()
+                        results.extend(rows)
+                        stats_all[key] = stats
+                        if errs:
+                            errors.extend([{"source": key, "type": "parquet", **e} for e in errs])
+                except Exception as exc:
+                    errors.append({"source": key, "type": kind, "error": str(exc)})
+        return results, errors, stats_all
+
+    try:
+        rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Aadhar records lookup failed: {exc}")
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    logger.info("lookup-aadhar-records target=%s* rows=%d errors=%d latency=%sms",
+                target[:3], len(rows), len(errors), elapsed_ms)
+    by_source = {}
+    for row in rows:
+        src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
+        by_source.setdefault(src, []).append(row)
+    return {
+        "status": "success" if rows else "not_found",
+        "success": bool(rows),
+        "message": "All records linked to this Aadhar/ID" if rows else "No records found",
+        "count": len(rows), "search_value": target,
+        "sources": {s: len(r) for s, r in by_source.items()},
+        "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
+        "data": rows,
+    }
+
+
+# ─── FULL RECURSIVE ───
 @app.get("/db/lookup-full")
 async def db_lookup_full(number: str, x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
@@ -1281,7 +1327,7 @@ async def db_lookup_full(number: str, x_api_key: str | None = Header(default=Non
     }
 
 
-# ─── EMAIL (Parquet) ───
+# ─── EMAIL ───
 @app.get("/db/lookup-email")
 async def db_lookup_email(email: str, x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
@@ -1311,9 +1357,7 @@ async def db_lookup_email(email: str, x_api_key: str | None = Header(default=Non
 
 # ─── UNIVERSAL ───
 def _universal_lookup(client, fs, target: str):
-    results = []
-    errors = []
-    stats_all = {}
+    results, errors, stats_all = [], [], {}
     tasks = []
     for name, cfg in SQLITE_DATABASES.items():
         tasks.append(("sqlite", name, cfg, target))
@@ -1388,8 +1432,6 @@ async def db_lookup_all(value: str, x_api_key: str | None = Header(default=None)
         raise HTTPException(status_code=502, detail=f"Lookup failed: {exc}")
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    logger.info("lookup-all target=%s* rows=%d errors=%d latency=%sms",
-                target[:3], len(rows), len(errors), elapsed_ms)
     by_source = {}
     for row in rows:
         src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
