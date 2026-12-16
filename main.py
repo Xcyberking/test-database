@@ -20,7 +20,7 @@ logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(
     title="AllIndiaDB Bucket API",
-    description="Private, read-only multi-source lookup API (SQLite + Parquet) — fast unified lookup, strict aadhar match.",
+    description="Private, read-only multi-source lookup API (SQLite + Parquet) — unified lookup, strict aadhar, fast.",
     version="3.6.0",
 )
 
@@ -277,7 +277,6 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
         if page is None:
             continue
         page_type = page[0]
-
         if page_type == 0x0A:
             count = int.from_bytes(page[3:5], "big")
             for i in range(count):
@@ -296,10 +295,8 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
                 if _remote_key_compare(key, target) == 0 and isinstance(values[-1], int):
                     results.append(values[-1])
             continue
-
         if page_type != 0x02:
             raise ValueError(f"Unexpected index page type: {page_type}")
-
         count = int.from_bytes(page[3:5], "big")
         right_child = int.from_bytes(page[8:12], "big")
         children = []
@@ -314,7 +311,6 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
                     sep_key = vals[0]
             children.append((child, sep_key))
         children.append((right_child, None))
-
         for i, (child, sep_key) in enumerate(children):
             child_lo = lo if i == 0 else children[i - 1][1]
             child_hi = hi if sep_key is None else sep_key
@@ -323,7 +319,6 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
             if child_hi is not None and _remote_key_compare(target, child_hi) > 0:
                 continue
             stack.append((child, child_lo, child_hi))
-
     seen = set()
     unique = []
     for r in results:
@@ -343,7 +338,6 @@ def _remote_table_lookup_by_rowid(client, object_key: str, root_page: int, targe
         visited.add(page_number)
         page = _remote_sqlite_page(client, object_key, page_number, stats)
         page_type = page[0]
-
         if page_type == 0x0D:
             count = int.from_bytes(page[3:5], "big")
             low, high = 0, count - 1
@@ -363,7 +357,6 @@ def _remote_table_lookup_by_rowid(client, object_key: str, root_page: int, targe
                 else:
                     high = mid - 1
             return None
-
         if page_type == 0x05:
             count = int.from_bytes(page[3:5], "big")
             right_child = int.from_bytes(page[8:12], "big")
@@ -381,9 +374,7 @@ def _remote_table_lookup_by_rowid(client, object_key: str, root_page: int, targe
                     low = mid + 1
             page_number = chosen
             continue
-
         raise ValueError(f"Unexpected table B-tree page type: {page_type}")
-
     raise ValueError("Table B-tree traversal exceeded safety limit")
 
 
@@ -671,6 +662,50 @@ def _alt_chain_in_ctx(client, ctx: dict, target: str, stats: dict,
     return rows
 
 
+def _full_resolve_in_ctx(client, ctx: dict, target: str, stats: dict,
+                         depth: int = 0, visited: set | None = None):
+    if visited is None:
+        visited = set()
+    visit_key = f"num:{ctx['db_name']}:{target}"
+    if visit_key in visited or depth > MAX_RESOLVE_DEPTH:
+        return []
+    visited.add(visit_key)
+    rows = _primary_lookup_in_ctx(client, ctx, target, stats)
+    if ctx["index_root"] is not None and ctx["alt_indexes"]:
+        for _col, obj in ctx["alt_indexes"]:
+            try:
+                extra = _lookup_rows_by_index(
+                    client, ctx["object_key"], int(obj["root_page"]), ctx["table_root"],
+                    ctx["column_names"], target, stats,
+                    {"source_db": ctx["db_name"], "source_type": "sqlite"},
+                )
+                rows.extend(extra)
+            except Exception:
+                continue
+    if len(rows) > MAX_ROWS_PER_LOOKUP:
+        rows = rows[:MAX_ROWS_PER_LOOKUP]
+    for row in rows:
+        alt = _extract_alternate_number(row)
+        if alt and alt != target:
+            row["alt_number"] = alt
+            row["alt_data"] = _full_resolve_in_ctx(client, ctx, alt, stats, depth + 1, visited)
+        id_field, id_val = _extract_id_value(row)
+        if id_field and id_val:
+            id_key = f"id:{ctx['db_name']}:{id_val}"
+            if id_key not in visited:
+                visited.add(id_key)
+                id_rows = _lookup_by_id_in_db_ctx(client, ctx, id_val, stats)
+                for ir in id_rows:
+                    alt2 = _extract_alternate_number(ir)
+                    if alt2 and alt2 != str(ir.get("mobile") or ""):
+                        ir["alt_number"] = alt2
+                        ir["alt_data"] = _full_resolve_in_ctx(client, ctx, alt2, stats, depth + 2, visited)
+                row["id_field"] = id_field
+                row["id_number"] = id_val
+                row["id_data"] = id_rows
+    return rows
+
+
 # ─── PARQUET (WITH FOOTER CACHE) ───
 _S3FS_INSTANCE = None
 _S3FS_LOCK = threading.Lock()
@@ -817,7 +852,7 @@ def _strict_aadhar_filter(rows: list, target: str) -> list:
             if v is None:
                 continue
             v_digits = re.sub(r"\D", "", str(v))
-            if v_digits and (v_digits == target_digits or target_digits.endswith(v_digits) or v_digits.endswith(target_digits)):
+            if v_digits and v_digits == target_digits:
                 matched = True
                 break
         if matched:
@@ -825,6 +860,7 @@ def _strict_aadhar_filter(rows: list, target: str) -> list:
     return out
 
 
+# ─── UNIFIED SQLITE LOOKUP ───
 def _unified_sqlite_lookup(client, target: str):
     results, errors, stats_all = [], [], {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES)) as pool:
@@ -853,7 +889,7 @@ def home():
     return {
         "name": "AllIndiaDB Bucket API",
         "version": "3.6.0",
-        "mode": "multi-source lookup — fast unified lookup, strict aadhar match",
+        "mode": "multi-source lookup — unified lookup, strict aadhar, fast",
         "bucket": BUCKET_NAME,
         "sqlite_databases": list(SQLITE_DATABASES.keys()),
         "parquet_datasets": {k: v["keys"] for k, v in PARQUET_DATASETS.items()},
@@ -1019,8 +1055,6 @@ async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail=f"Lookup failed: {exc}")
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    logger.info("lookup target=%s* rows=%d errors=%d latency=%sms",
-                target[:3], len(rows), len(errors), elapsed_ms)
     by_source = {}
     for row in rows:
         src = row.get("source_db", "unknown")
@@ -1128,7 +1162,7 @@ async def db_lookup_aadhar_records(aadhar: str, x_api_key: str | None = Header(d
     - SQLite both DBs (id index lookup) — full rows, filtered strictly
     - Parquet idx_aadhar (pushdown filter) — full rows, filtered strictly
     No alternate chain expansion — sirf usi aadhar ka data.
-    All parallel + fast.
+    All parallel + fast (footer cache + context cache + pushdown).
     """
     require_api_key(x_api_key)
     target = re.sub(r"\s+", "", aadhar.strip())
@@ -1145,9 +1179,7 @@ async def db_lookup_aadhar_records(aadhar: str, x_api_key: str | None = Header(d
             try:
                 ctx = _db_context_cached(client, name, cfg)
                 stats = {"remote_page_reads": 0, "cache_hits": 0, "db": name}
-                # id/aadhar column lookup — full rows
                 rows = _lookup_by_id_in_db_ctx(client, ctx, target, stats)
-                # strict filter — only exact aadhar matches
                 rows = _strict_aadhar_filter(rows, target)
                 return rows, stats, None
             except Exception as exc:
@@ -1156,13 +1188,14 @@ async def db_lookup_aadhar_records(aadhar: str, x_api_key: str | None = Header(d
         def _parquet_worker(ds_name, ds_cfg):
             try:
                 rows, stats, errs = _lookup_in_parquet_dataset(fs, ds_name, ds_cfg, target)
-                # strict filter
                 rows = _strict_aadhar_filter(rows, target)
                 return rows, stats, errs
             except Exception as exc:
                 return [], {}, [{"error": str(exc)}]
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES) + 1) as pool:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(SQLITE_DATABASES) + 1
+        ) as pool:
             futs = {}
             for name, cfg in SQLITE_DATABASES.items():
                 futs[pool.submit(_sqlite_worker, name, cfg)] = ("sqlite", name)
