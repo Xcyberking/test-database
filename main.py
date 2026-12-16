@@ -20,8 +20,8 @@ logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(
     title="AllIndiaDB Bucket API",
-    description="Private, read-only multi-source lookup API (SQLite + Parquet) — unified lookup, strict aadhar, fast.",
-    version="3.6.0",
+    description="Private, read-only multi-source lookup API (SQLite + Parquet) — all endpoints preserved, strict aadhar, fast.",
+    version="3.7.0",
 )
 
 # ─── CONFIG ───
@@ -731,7 +731,6 @@ def _s3fs_filesystem():
 
 
 def _cached_parquet_schema(fs, object_key: str):
-    """Cache parquet schema + metadata — avoid re-reading footer every time."""
     now = time.monotonic()
     with _PARQUET_FOOTER_CACHE_LOCK:
         cached = _PARQUET_FOOTER_CACHE.get(object_key)
@@ -840,7 +839,7 @@ def _parquet_file_info(fs, object_key: str, client=None):
     return info
 
 
-# ─── STRICT AADHAR MATCH ───
+# ─── STRICT AADHAR FILTER ───
 def _strict_aadhar_filter(rows: list, target: str) -> list:
     """Keep only rows where the aadhar/id field EXACTLY matches target."""
     out = []
@@ -860,7 +859,7 @@ def _strict_aadhar_filter(rows: list, target: str) -> list:
     return out
 
 
-# ─── UNIFIED SQLITE LOOKUP ───
+# ─── UNIFIED SQLITE LOOKUP (primary + alternate) ───
 def _unified_sqlite_lookup(client, target: str):
     results, errors, stats_all = [], [], {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES)) as pool:
@@ -888,16 +887,19 @@ def _unified_sqlite_lookup(client, target: str):
 def home():
     return {
         "name": "AllIndiaDB Bucket API",
-        "version": "3.6.0",
-        "mode": "multi-source lookup — unified lookup, strict aadhar, fast",
+        "version": "3.7.0",
+        "mode": "multi-source lookup — all endpoints preserved, strict aadhar, fast",
         "bucket": BUCKET_NAME,
         "sqlite_databases": list(SQLITE_DATABASES.keys()),
         "parquet_datasets": {k: v["keys"] for k, v in PARQUET_DATASETS.items()},
         "endpoints": {
             "dashboard": "/dashboard", "docs": "/docs", "health": "/health",
             "lookup": "/db/lookup?number=9876543210  (UNIFIED — primary + alternate chain)",
+            "lookup_alt": "/db/lookup-alt?number=9876543210  (alternate chain only)",
+            "lookup_alt_only": "/db/lookup-alt-only?number=9876543211  (alternate column only)",
             "lookup_id": "/db/lookup-id?id=123456789012  (SQLite + Parquet id/aadhar)",
-            "lookup_aadhar_records": "/db/lookup-aadhar-records?aadhar=123456789012  (strict aadhar match — full records)",
+            "lookup_aadhar_records": "/db/lookup-aadhar-records?aadhar=123456789012  (STRICT aadhar — full records)",
+            "lookup_full": "/db/lookup-full?number=9876543210  (full recursive)",
             "lookup_email": "/db/lookup-email?email=x@y.com  (Parquet email)",
             "lookup_all": "/db/lookup-all?value=X  (EVERYTHING)",
             "parquet_list": "/db/parquet/list",
@@ -1036,7 +1038,7 @@ def parquet_list(x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail=f"Parquet listing failed: {exc}")
 
 
-# ─── UNIFIED LOOKUP ───
+# ─── UNIFIED LOOKUP (primary + alternate) ───
 @app.get("/db/lookup")
 async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
@@ -1068,6 +1070,108 @@ async def db_lookup(number: str, x_api_key: str | None = Header(default=None)):
         "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
         "data": rows,
     }
+
+
+# ─── ALTERNATE CHAIN ───
+@app.get("/db/lookup-alt")
+async def db_lookup_alt(number: str, x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
+    target = number.strip()
+    if not target or len(target) > 32 or not target.isdigit():
+        raise HTTPException(status_code=400, detail="Enter a numeric value up to 32 digits")
+    started = time.perf_counter()
+
+    def _sync():
+        client = s3_client()
+        return _unified_sqlite_lookup(client, target)
+
+    try:
+        rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Alt lookup failed: {exc}")
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    by_source = {}
+    for row in rows:
+        src = row.get("source_db", "unknown")
+        by_source.setdefault(src, []).append(row)
+    return {
+        "status": "success" if rows else "not_found",
+        "success": bool(rows),
+        "message": "Records found (alternate chain)" if rows else "No records found",
+        "count": len(rows),
+        "sources": {s: len(r) for s, r in by_source.items()},
+        "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
+        "data": rows,
+    }
+
+
+# ─── ALT-ONLY ───
+@app.get("/db/lookup-alt-only")
+async def db_lookup_alt_only(number: str, x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
+    target = number.strip()
+    if not target or len(target) > 32 or not target.isdigit():
+        raise HTTPException(status_code=400, detail="Enter a numeric value up to 32 digits")
+    started = time.perf_counter()
+
+    def _sync():
+        client = s3_client()
+        results, errors, stats_all = [], [], {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES)) as pool:
+            futs = {}
+            for name, cfg in SQLITE_DATABASES.items():
+                try:
+                    ctx = _db_context_cached(client, name, cfg)
+                    stats = {"remote_page_reads": 0, "cache_hits": 0, "db": name}
+                    futs[pool.submit(_alt_only_worker, client, ctx, target, stats)] = (name, stats)
+                except Exception as exc:
+                    errors.append({"source": name, "type": "sqlite", "error": str(exc)})
+            for fut in concurrent.futures.as_completed(futs):
+                name, stats = futs[fut]
+                try:
+                    rows = fut.result()
+                    results.extend(rows)
+                    stats_all[name] = stats
+                except Exception as exc:
+                    errors.append({"source": name, "type": "sqlite", "error": str(exc)})
+        return results, errors, stats_all
+
+    try:
+        rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Alt-only lookup failed: {exc}")
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    by_source = {}
+    for row in rows:
+        src = row.get("source_db", "unknown")
+        by_source.setdefault(src, []).append(row)
+    return {
+        "status": "success" if rows else "not_found",
+        "success": bool(rows),
+        "message": "Records found via alternate column" if rows else "No records found",
+        "count": len(rows),
+        "sources": {s: len(r) for s, r in by_source.items()},
+        "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
+        "data": rows,
+    }
+
+
+def _alt_only_worker(client, ctx, target, stats):
+    rows = []
+    if ctx["index_root"] is not None:
+        for _col, obj in ctx["alt_indexes"]:
+            try:
+                extra = _lookup_rows_by_index(
+                    client, ctx["object_key"], int(obj["root_page"]), ctx["table_root"],
+                    ctx["column_names"], target, stats,
+                    {"source_db": ctx["db_name"], "source_type": "sqlite"},
+                )
+                rows.extend(extra)
+            except Exception:
+                continue
+    return rows
 
 
 # ─── UNIFIED ID/AADHAR ───
@@ -1244,6 +1348,59 @@ async def db_lookup_aadhar_records(aadhar: str, x_api_key: str | None = Header(d
         "sources": {s: len(r) for s, r in by_source.items()},
         "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
         "data": rows,
+    }
+
+
+# ─── FULL RECURSIVE ───
+@app.get("/db/lookup-full")
+async def db_lookup_full(number: str, x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
+    target = number.strip()
+    if not target or len(target) > 32 or not target.isdigit():
+        raise HTTPException(status_code=400, detail="Enter a numeric value up to 32 digits")
+    started = time.perf_counter()
+
+    def _sync():
+        client = s3_client()
+        results, errors, stats_all = [], [], {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(SQLITE_DATABASES)) as pool:
+            futs = {}
+            for name, cfg in SQLITE_DATABASES.items():
+                try:
+                    ctx = _db_context_cached(client, name, cfg)
+                    stats = {"remote_page_reads": 0, "cache_hits": 0, "db": name}
+                    futs[pool.submit(_full_resolve_in_ctx, client, ctx, target, stats)] = (name, stats)
+                except Exception as exc:
+                    errors.append({"source": name, "type": "sqlite", "error": str(exc)})
+            for fut in concurrent.futures.as_completed(futs):
+                name, stats = futs[fut]
+                try:
+                    rows = fut.result()
+                    results.extend(rows)
+                    stats_all[name] = stats
+                except Exception as exc:
+                    errors.append({"source": name, "type": "sqlite", "error": str(exc)})
+        return results, errors, stats_all
+
+    try:
+        rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Full lookup failed: {exc}")
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    by_source = {}
+    for row in rows:
+        src = row.get("source_db", "unknown")
+        by_source.setdefault(src, []).append(row)
+    return {
+        "status": "success" if rows else "not_found",
+        "success": bool(rows),
+        "message": "Records found (full recursive)" if rows else "No records found",
+        "count": len(rows),
+        "sources": {s: len(r) for s, r in by_source.items()},
+        "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
+        "data": rows,
+        "note": "Slow full-expansion. Use /db/lookup for fast primary only.",
     }
 
 
