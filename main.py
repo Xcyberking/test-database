@@ -1,3 +1,7 @@
+# language: Python, file: main.py, runtime: Python 3.10+
+# deps: fastapi uvicorn boto3 s3fs pyarrow
+# run: uvicorn main:app --host 0.0.0.0 --port 8000
+
 import os
 import re
 import logging
@@ -747,4 +751,144 @@ def db_status(x_api_key: str | None = Header(default=None)):
     require_api_key(x_api_key)
     try:
         data = read_object_metadata()
-        return {"connected": data
+        return {"connected": data["connected"], "object_found": data["object_found"],
+                "bucket": data["bucket"], "object": data["object"], "size_bytes": data["size_bytes"]}
+    except ClientError as exc:
+        return {"connected": True, "object_found": False,
+                "provider_code": str(exc.response.get("Error", {}).get("Code", "Unknown"))}
+    except BotoCoreError:
+        raise HTTPException(status_code=502, detail="Could not reach bucket")
+
+
+@app.get("/db/lookup-id")
+async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
+    """UNIFIED: SQLite + Parquet id/aadhar — saare matching rows, alt chain nahi."""
+    require_api_key(x_api_key)
+    target = re.sub(r"\s+", "", id.strip())
+    if not target or len(target) > 32:
+        raise HTTPException(status_code=400, detail="Enter a valid ID up to 32 characters")
+    started = time.perf_counter()
+
+    def _sync():
+        client = s3_client()
+        fs = _s3fs_filesystem()
+        results, errors, stats_all = [], [], {}
+
+        # SQLite parallel
+        sql_rows, sql_errors, sql_stats = _run_sqlite_workers(client, _worker_id, target)
+        results.extend(sql_rows)
+        errors.extend(sql_errors)
+        stats_all.update(sql_stats)
+
+        # Parquet parallel
+        def _parquet_worker(ds_name, ds_cfg):
+            try:
+                rows, stats, errs = _lookup_in_parquet_dataset(fs, ds_name, ds_cfg, target)
+                return rows, stats, errs
+            except Exception as exc:
+                return [], {}, [{"error": str(exc)}]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            if "idx_aadhar" in PARQUET_DATASETS:
+                fut = pool.submit(_parquet_worker, "idx_aadhar", PARQUET_DATASETS["idx_aadhar"])
+                try:
+                    rows, stats, errs = fut.result()
+                    results.extend(rows)
+                    stats_all["parquet:idx_aadhar"] = stats
+                    if errs:
+                        errors.extend([{"source": "parquet:idx_aadhar", "type": "parquet", **e} for e in errs])
+                except Exception as exc:
+                    errors.append({"source": "parquet:idx_aadhar", "type": "parquet", "error": str(exc)})
+        return results, errors, stats_all
+
+    try:
+        rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"ID lookup failed: {exc}")
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    by_source = {}
+    for row in rows:
+        src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
+        by_source.setdefault(src, []).append(row)
+    return {
+        "status": "success" if rows else "not_found",
+        "success": bool(rows),
+        "message": "Records found (SQLite + Parquet id)" if rows else "No records found",
+        "mode": "id_unified",
+        "count": len(rows), "search_value": target,
+        "sources": {s: len(r) for s, r in by_source.items()},
+        "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
+        "data": rows,
+    }
+
+
+@app.get("/db/lookup-aadhar-records")
+async def db_lookup_aadhar_records(aadhar: str, x_api_key: str | None = Header(default=None)):
+    """STRICT aadhar — only exact match records. SQLite + Parquet."""
+    require_api_key(x_api_key)
+    target = re.sub(r"\s+", "", aadhar.strip())
+    if not target or len(target) > 32:
+        raise HTTPException(status_code=400, detail="Enter a valid Aadhar/ID up to 32 characters")
+    started = time.perf_counter()
+
+    def _sync():
+        client = s3_client()
+        fs = _s3fs_filesystem()
+        results, errors, stats_all = [], [], {}
+
+        # SQLite parallel
+        sql_rows, sql_errors, sql_stats = _run_sqlite_workers(client, _worker_id, target)
+        sql_rows = _strict_aadhar_filter(sql_rows, target)
+        results.extend(sql_rows)
+        errors.extend(sql_errors)
+        stats_all.update(sql_stats)
+
+        # Parquet parallel
+        def _parquet_worker(ds_name, ds_cfg):
+            try:
+                rows, stats, errs = _lookup_in_parquet_dataset(fs, ds_name, ds_cfg, target)
+                rows = _strict_aadhar_filter(rows, target)
+                return rows, stats, errs
+            except Exception as exc:
+                return [], {}, [{"error": str(exc)}]
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            if "idx_aadhar" in PARQUET_DATASETS:
+                fut = pool.submit(_parquet_worker, "idx_aadhar", PARQUET_DATASETS["idx_aadhar"])
+                try:
+                    rows, stats, errs = fut.result()
+                    results.extend(rows)
+                    stats_all["parquet:idx_aadhar"] = stats
+                    if errs:
+                        errors.extend([{"source": "parquet:idx_aadhar", "type": "parquet", **e} for e in errs])
+                except Exception as exc:
+                    errors.append({"source": "parquet:idx_aadhar", "type": "parquet", "error": str(exc)})
+        return results, errors, stats_all
+
+    try:
+        rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Aadhar records lookup failed: {exc}")
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
+    by_source = {}
+    for row in rows:
+        src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
+        by_source.setdefault(src, []).append(row)
+    return {
+        "status": "success" if rows else "not_found",
+        "success": bool(rows),
+        "message": "Records matched strictly for this Aadhar/ID" if rows else "No records found",
+        "mode": "aadhar_strict",
+        "count": len(rows), "search_value": target,
+        "matched_by": "aadhar",
+        "sources": {s: len(r) for s, r in by_source.items()},
+        "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
+        "data": rows,
+    }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run("main:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), workers=1)
