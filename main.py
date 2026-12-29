@@ -10,7 +10,7 @@ import threading
 import struct
 import asyncio
 import concurrent.futures
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
 
 import boto3
@@ -24,7 +24,7 @@ logging.basicConfig(level=logging.INFO)
 app = FastAPI(
     title="AllIndiaDB Aadhar/ID API",
     description="Fast Aadhar/ID lookup — SQLite + Parquet, all matching rows, no alt chain.",
-    version="5.0.0",
+    version="5.1.0",
 )
 
 # ─── CONFIG ───
@@ -63,16 +63,16 @@ ID_FIELD_NAMES = (
     "uid", "uidai", "id", "id_number", "aadhar_no", "aadhaar_no",
 )
 ID_COLUMN_CANDIDATES = {f.lower() for f in ID_FIELD_NAMES}
-
-# Fields to exclude from response (alt chain hata diya)
 EXCLUDE_FIELDS = {"alternate", "alt_number", "alternate_number", "alt_mobile", "alt", "alt_data"}
 
-LOOKUP_WORKERS = 16
-PAGE_CACHE_TTL = 300
-PAGE_CACHE_LIMIT = 2048
-DB_CONTEXT_CACHE_TTL = 300
-PARQUET_FOOTER_CACHE_TTL = 300
+LOOKUP_WORKERS = 32
+PAGE_CACHE_TTL = 600
+PAGE_CACHE_LIMIT = 4096
+DB_CONTEXT_CACHE_TTL = 600
+PARQUET_FOOTER_CACHE_TTL = 600
 PARQUET_FOOTER_CACHE_LIMIT = 128
+INDEX_MAX_PAGES = 64
+TABLE_MAX_PAGES = 32
 MAX_MATCHES = int(os.getenv("MAX_MATCHES", "500"))
 
 
@@ -83,7 +83,7 @@ def require_api_key(value: str | None):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
-# ─── SHARED S3 CLIENT (fast) ───
+# ─── SHARED S3 CLIENT ───
 _S3 = None
 _S3_LOCK = threading.Lock()
 
@@ -104,10 +104,10 @@ def s3_client():
                 config=Config(
                     region_name="us-east-1",
                     s3={"addressing_style": "path"},
-                    connect_timeout=8,
-                    read_timeout=60,
-                    retries={"max_attempts": 3, "mode": "standard"},
-                    max_pool_connections=LOOKUP_WORKERS * 4,
+                    connect_timeout=5,
+                    read_timeout=30,
+                    retries={"max_attempts": 2, "mode": "standard"},
+                    max_pool_connections=LOOKUP_WORKERS * 8,
                 ),
             )
     return _S3
@@ -223,6 +223,39 @@ def _remote_sqlite_page(client, object_key: str, page_number: int, stats: dict |
     return data
 
 
+def _prefetch_pages(client, object_key: str, page_numbers: list[int], stats: dict | None = None):
+    """Parallel page prefetch — cache miss wale pages ko ek saath fetch karo."""
+    need = []
+    now = time.monotonic()
+    with _REMOTE_PAGE_CACHE_LOCK:
+        for p in page_numbers:
+            key = (object_key, p)
+            cached = _REMOTE_PAGE_CACHE.get(key)
+            if not cached or now - cached[0] >= PAGE_CACHE_TTL:
+                need.append(p)
+    if not need:
+        return
+    need = list(dict.fromkeys(need))
+
+    def _fetch(p):
+        try:
+            return p, _read_remote_range(client, object_key, (p - 1) * 4096, 4096)
+        except Exception:
+            return p, None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, len(need))) as ex:
+        for p, data in ex.map(_fetch, need):
+            if data is None:
+                continue
+            with _REMOTE_PAGE_CACHE_LOCK:
+                _REMOTE_PAGE_CACHE[(object_key, p)] = (time.monotonic(), data)
+                _REMOTE_PAGE_CACHE.move_to_end((object_key, p))
+                while len(_REMOTE_PAGE_CACHE) > PAGE_CACHE_LIMIT:
+                    _REMOTE_PAGE_CACHE.popitem(last=False)
+            if stats is not None:
+                stats["remote_page_reads"] = stats.get("remote_page_reads", 0) + 1
+
+
 def _remote_schema_objects(client, object_key: str):
     page = _remote_sqlite_page(client, object_key, 1)
     if len(page) != 4096 or not page.startswith(b"SQLite format 3\x00") or page[100] != 0x0D:
@@ -253,68 +286,63 @@ def _remote_key_compare(value, target: str) -> int:
 
 
 def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, target: str,
-                                    max_pages: int = 512, stats: dict | None = None):
+                                    max_pages: int = INDEX_MAX_PAGES, stats: dict | None = None):
     results = []
     pages_walked = 0
     visited = set()
+    to_read = [root_page]
 
-    def read_page(n):
-        nonlocal pages_walked
-        if n in visited:
-            return None
-        visited.add(n)
-        pages_walked += 1
-        return _remote_sqlite_page(client, object_key, n, stats)
-
-    stack = [(root_page, None, None)]
-    while stack and pages_walked < max_pages:
-        page_number, lo, hi = stack.pop()
-        page = read_page(page_number)
-        if page is None:
-            continue
-        page_type = page[0]
-        if page_type == 0x0A:
+    # BFS with prefetch — har level ke pages ek saath
+    while to_read and pages_walked < max_pages:
+        batch = [p for p in dict.fromkeys(to_read) if p not in visited][:max_pages - pages_walked]
+        to_read = []
+        if not batch:
+            break
+        _prefetch_pages(client, object_key, batch, stats)
+        for page_number in batch:
+            if page_number in visited:
+                continue
+            visited.add(page_number)
+            pages_walked += 1
+            try:
+                page = _remote_sqlite_page(client, object_key, page_number, stats)
+            except Exception:
+                continue
+            page_type = page[0]
+            if page_type == 0x0A:
+                count = int.from_bytes(page[3:5], "big")
+                for i in range(count):
+                    offset = int.from_bytes(page[8 + 2 * i:10 + 2 * i], "big")
+                    payload_size, pos = _sqlite_varint(page, offset)
+                    if payload_size > 4096 or pos + payload_size > 4096:
+                        continue
+                    values = _sqlite_record(page[pos:pos + payload_size])
+                    if not values:
+                        continue
+                    key = values[0]
+                    if _remote_key_compare(key, target) == 0 and isinstance(values[-1], int):
+                        results.append(values[-1])
+                continue
+            if page_type != 0x02:
+                continue
             count = int.from_bytes(page[3:5], "big")
+            right_child = int.from_bytes(page[8:12], "big")
+            children = []
             for i in range(count):
-                offset = int.from_bytes(page[8 + 2 * i:10 + 2 * i], "big")
-                payload_size, pos = _sqlite_varint(page, offset)
-                if payload_size > 4096 or pos + payload_size > 4096:
+                offset = int.from_bytes(page[12 + 2 * i:14 + 2 * i], "big")
+                child = int.from_bytes(page[offset:offset + 4], "big")
+                payload_size, pos = _sqlite_varint(page, offset + 4)
+                sep_key = None
+                if payload_size <= 4096 and pos + payload_size <= 4096:
+                    vals = _sqlite_record(page[pos:pos + payload_size])
+                    if vals:
+                        sep_key = vals[0]
+                children.append((child, sep_key))
+            children.append((right_child, None))
+            for i, (child, sep_key) in enumerate(children):
+                if sep_key is not None and _remote_key_compare(target, sep_key) > 0:
                     continue
-                values = _sqlite_record(page[pos:pos + payload_size])
-                if not values:
-                    continue
-                key = values[0]
-                if lo is not None and _remote_key_compare(key, lo) <= 0:
-                    continue
-                if hi is not None and _remote_key_compare(key, hi) > 0:
-                    continue
-                if _remote_key_compare(key, target) == 0 and isinstance(values[-1], int):
-                    results.append(values[-1])
-            continue
-        if page_type != 0x02:
-            raise ValueError(f"Unexpected index page type: {page_type}")
-        count = int.from_bytes(page[3:5], "big")
-        right_child = int.from_bytes(page[8:12], "big")
-        children = []
-        for i in range(count):
-            offset = int.from_bytes(page[12 + 2 * i:14 + 2 * i], "big")
-            child = int.from_bytes(page[offset:offset + 4], "big")
-            payload_size, pos = _sqlite_varint(page, offset + 4)
-            sep_key = None
-            if payload_size <= 4096 and pos + payload_size <= 4096:
-                vals = _sqlite_record(page[pos:pos + payload_size])
-                if vals:
-                    sep_key = vals[0]
-            children.append((child, sep_key))
-        children.append((right_child, None))
-        for i, (child, sep_key) in enumerate(children):
-            child_lo = lo if i == 0 else children[i - 1][1]
-            child_hi = hi if sep_key is None else sep_key
-            if child_lo is not None and _remote_key_compare(target, child_lo) <= 0 and i > 0:
-                continue
-            if child_hi is not None and _remote_key_compare(target, child_hi) > 0:
-                continue
-            stack.append((child, child_lo, child_hi))
+                to_read.append(child)
     seen = set()
     unique = []
     for r in results:
@@ -325,7 +353,7 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
 
 
 def _remote_table_lookup_by_rowid(client, object_key: str, root_page: int, target_rowid: int,
-                                  max_pages: int = 64, stats: dict | None = None):
+                                  max_pages: int = TABLE_MAX_PAGES, stats: dict | None = None):
     page_number = root_page
     visited = set()
     for _ in range(max_pages):
@@ -394,6 +422,28 @@ def _remote_read_overflow_record(client, object_key: str, page, pos, payload_siz
     return _sqlite_record(b"".join(chunks))
 
 
+def _remote_table_lookup_rowids_batch(client, object_key: str, root_page: int,
+                                      rowids: list[int], max_pages: int = TABLE_MAX_PAGES,
+                                      stats: dict | None = None):
+    """Ek hi table root se multiple rowids — shared upper levels, parallel leaf descents."""
+    if not rowids:
+        return {}
+    targets = list(dict.fromkeys(rowids))
+
+    def _one(rid):
+        try:
+            return rid, _remote_table_lookup_by_rowid(client, object_key, root_page, rid, max_pages, stats)
+        except Exception:
+            return rid, None
+
+    out = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, len(targets))) as ex:
+        for rid, rec in ex.map(_one, targets):
+            if rec is not None:
+                out[rid] = rec
+    return out
+
+
 def _parse_column_names(table_sql: str):
     col_block = re.search(r"\((.*)\)\s*$", table_sql or "", flags=re.DOTALL)
     names = []
@@ -432,12 +482,12 @@ def _fmt_address(addr):
 
 
 def _strip_excluded(row: dict) -> dict:
-    """Alt fields hata do response se."""
     if not isinstance(row, dict):
         return row
     out = {}
+    excluded = {f.lower() for f in EXCLUDE_FIELDS}
     for k, v in row.items():
-        if k.lower() in {f.lower() for f in EXCLUDE_FIELDS}:
+        if k.lower() in excluded:
             continue
         out[k] = v
     return out
@@ -486,64 +536,63 @@ def _db_context(client, db_name: str, db_config: dict):
     if not table_obj or not isinstance(table_obj.get("root_page"), int) or table_obj["root_page"] < 2:
         raise ValueError(f"{db_name}: table '{table_name}' not found")
     column_names = _parse_column_names(table_obj.get("sql") or "")
+    id_indexes = []
+    for c in column_names:
+        if c.lower() in ID_COLUMN_CANDIDATES:
+            idx = _find_index_for_column(objects, table_name, c)
+            if idx and isinstance(idx.get("root_page"), int) and idx["root_page"] >= 2:
+                id_indexes.append((c, int(idx["root_page"])))
     return {
         "object_key": object_key, "objects": objects,
         "table_obj": table_obj,
         "table_root": int(table_obj["root_page"]),
         "column_names": column_names,
+        "id_indexes": id_indexes,
         "db_name": db_name,
     }
 
 
-def _lookup_rows_by_index(client, object_key: str, index_root: int, table_root: int,
-                          column_names: list, target: str, stats: dict,
-                          source_meta: dict):
-    rowids, _ = _remote_find_index_entry_rowids(client, object_key, index_root, target, stats=stats)
-    rows = []
-    if not rowids:
-        return rows
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(LOOKUP_WORKERS, max(1, len(rowids)))) as ex:
-        futs = {ex.submit(_remote_table_lookup_by_rowid, client, object_key, table_root, rid, 64, stats): rid for rid in rowids}
-        for fut in concurrent.futures.as_completed(futs):
-            try:
-                record = fut.result()
-            except Exception:
-                continue
-            if record is None:
-                continue
-            row = {name: (record[i] if i < len(record) else None)
-                   for i, name in enumerate(column_names)} if column_names else {}
-            row["formatted_address"] = _fmt_address(row.get("address"))
-            row.update(source_meta)
-            rows.append(_strip_excluded(row))
-    return rows
-
-
 def _lookup_by_id_in_db_ctx(client, ctx: dict, target: str, stats: dict):
-    """Saare id/aadhar columns ke indexes se lookup — sab matching rows."""
     object_key = ctx["object_key"]
     table_root = ctx["table_root"]
     column_names = ctx["column_names"]
-    objects = ctx["objects"]
     table_obj = ctx["table_obj"]
     source_meta = {"source_db": ctx["db_name"], "source_type": "sqlite"}
     rows = []
-    id_columns = [c for c in column_names if c.lower() in ID_COLUMN_CANDIDATES]
-    for id_col in id_columns:
-        idx = _find_index_for_column(objects, "users", id_col)
-        if idx and isinstance(idx.get("root_page"), int) and idx["root_page"] >= 2:
-            extra = _lookup_rows_by_index(client, object_key, int(idx["root_page"]), table_root,
-                                          column_names, target, stats, source_meta)
-            rows.extend(extra)
-        else:
-            table_sql = (table_obj.get("sql") or "").lower()
-            if re.search(r'\b' + re.escape(id_col.lower()) + r'\b\s+integer\s+primary\s+key', table_sql) and target.isdigit():
-                rec = _remote_table_lookup_by_rowid(client, object_key, table_root, int(target), stats=stats)
-                if rec is not None:
-                    r = {n: (rec[i] if i < len(rec) else None) for i, n in enumerate(column_names)}
-                    r["formatted_address"] = _fmt_address(r.get("address"))
-                    r.update(source_meta)
-                    rows.append(_strip_excluded(r))
+    rowid_set = set()
+
+    # har id index se rowids collect karo (parallel)
+    def _walk_idx(idx_root):
+        try:
+            rids, _ = _remote_find_index_entry_rowids(client, object_key, idx_root, target, stats=stats)
+            return rids
+        except Exception:
+            return []
+
+    if ctx["id_indexes"]:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ctx["id_indexes"])) as ex:
+            for rids in ex.map(lambda t: _walk_idx(t[1]), ctx["id_indexes"]):
+                rowid_set.update(rids)
+
+    # primary key fallback
+    table_sql = (table_obj.get("sql") or "").lower()
+    for c in column_names:
+        if c.lower() in ID_COLUMN_CANDIDATES and re.search(
+                r'\b' + re.escape(c.lower()) + r'\b\s+integer\s+primary\s+key', table_sql) and target.isdigit():
+            rowid_set.add(int(target))
+
+    if not rowid_set:
+        return rows
+
+    rowids = list(rowid_set)[:MAX_MATCHES]
+    _prefetch_pages(client, object_key, [table_root], stats)
+    recs = _remote_table_lookup_rowids_batch(client, object_key, table_root, rowids, stats=stats)
+    for rid, record in recs.items():
+        row = {name: (record[i] if i < len(record) else None)
+               for i, name in enumerate(column_names)} if column_names else {}
+        row["formatted_address"] = _fmt_address(row.get("address"))
+        row.update(source_meta)
+        rows.append(_strip_excluded(row))
     return rows
 
 
@@ -574,7 +623,7 @@ def _run_sqlite_workers(client, worker_fn, target):
     return results, errors, stats_all
 
 
-# ─── PARQUET (shared S3, fast) ───
+# ─── PARQUET ───
 _S3FS_INSTANCE = None
 _S3FS_LOCK = threading.Lock()
 _PARQUET_FOOTER_CACHE = OrderedDict()
@@ -592,8 +641,8 @@ def _s3fs_filesystem():
                 key=ACCESS_KEY,
                 secret=SECRET_KEY,
                 client_kwargs={"endpoint_url": ENDPOINT_URL, "region_name": "us-east-1",
-                               "config": {"max_pool_connections": LOOKUP_WORKERS * 4}},
-                config_kwargs={"s3": {"addressing_style": "path"}, "retries": {"max_attempts": 3}},
+                               "config": {"max_pool_connections": LOOKUP_WORKERS * 8}},
+                config_kwargs={"s3": {"addressing_style": "path"}, "retries": {"max_attempts": 2}},
             )
     return _S3FS_INSTANCE
 
@@ -621,7 +670,6 @@ def _cached_parquet_schema(fs, object_key: str):
 
 
 def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: list[str]):
-    """Fast parquet search — pushdown + fallback, saare matching rows."""
     import pyarrow.parquet as pq
     import pyarrow.compute as pc
     import pyarrow as pa
@@ -636,17 +684,33 @@ def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: 
     if not matched:
         return []
     path = f"{BUCKET_NAME}/{object_key}"
+
+    # target ko har matched column ke type me cast karo — pushdown tabhi kaam karta hai
     with fs.open(path, "rb") as f:
         pf = pq.ParquetFile(f)
-        # pushdown — row-group stats prune
+        # row-group stats se prune — sirf relevant row groups read
         try:
-            filters = [(col, "==", target) for col in matched]
-            table = pf.read(filters=filters)
-            if table.num_rows > 0:
-                return [_strip_excluded(r) for r in table.to_pylist()]
+            filters = []
+            for col in matched:
+                t = schema.field(col).type
+                if pa.types.is_integer(t):
+                    if not target.isdigit():
+                        continue
+                    filters.append((col, "==", int(target)))
+                elif pa.types.is_floating(t):
+                    try:
+                        filters.append((col, "==", float(target)))
+                    except Exception:
+                        pass
+                else:
+                    filters.append((col, "==", target))
+            if filters:
+                table = pf.read(filters=filters)
+                if table.num_rows > 0:
+                    return [_strip_excluded(r) for r in table.to_pylist()]
         except Exception as e:
             logger.debug(f"parquet pushdown failed {object_key}: {e}")
-        # fallback — read columns + mask
+        # fallback — sirf matched columns read karo, mask
         try:
             table = pf.read(columns=matched)
             mask = None
@@ -699,7 +763,6 @@ def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, targ
 
 # ─── STRICT AADHAR FILTER ───
 def _strict_aadhar_filter(rows: list, target: str) -> list:
-    """Exact aadhar/id match — sirf wahi rows jinka aadhar column target se exactly match kare."""
     out = []
     target_digits = re.sub(r"\D", "", target)
     if not target_digits:
@@ -724,13 +787,13 @@ def _strict_aadhar_filter(rows: list, target: str) -> list:
 def home():
     return {
         "name": "AllIndiaDB Aadhar/ID API",
-        "version": "5.0.0",
+        "version": "5.1.0",
         "bucket": BUCKET_NAME,
         "endpoints": {
             "health": "/health",
             "status": "/db/status",
-            "lookup_id": "/db/lookup-id?id=123456789012  (all matching rows — SQLite + Parquet)",
-            "lookup_aadhar": "/db/lookup-aadhar-records?aadhar=123456789012  (strict aadhar, all matches)",
+            "lookup_id": "/db/lookup-id?id=123456789012",
+            "lookup_aadhar": "/db/lookup-aadhar-records?aadhar=123456789012",
         },
         "auth": "X-API-Key header required",
     }
@@ -762,7 +825,6 @@ def db_status(x_api_key: str | None = Header(default=None)):
 
 @app.get("/db/lookup-id")
 async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
-    """UNIFIED: SQLite + Parquet id/aadhar — saare matching rows, alt chain nahi."""
     require_api_key(x_api_key)
     target = re.sub(r"\s+", "", id.strip())
     if not target or len(target) > 32:
@@ -774,13 +836,11 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
         fs = _s3fs_filesystem()
         results, errors, stats_all = [], [], {}
 
-        # SQLite parallel
         sql_rows, sql_errors, sql_stats = _run_sqlite_workers(client, _worker_id, target)
         results.extend(sql_rows)
         errors.extend(sql_errors)
         stats_all.update(sql_stats)
 
-        # Parquet parallel
         def _parquet_worker(ds_name, ds_cfg):
             try:
                 rows, stats, errs = _lookup_in_parquet_dataset(fs, ds_name, ds_cfg, target)
@@ -825,7 +885,6 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
 
 @app.get("/db/lookup-aadhar-records")
 async def db_lookup_aadhar_records(aadhar: str, x_api_key: str | None = Header(default=None)):
-    """STRICT aadhar — only exact match records. SQLite + Parquet."""
     require_api_key(x_api_key)
     target = re.sub(r"\s+", "", aadhar.strip())
     if not target or len(target) > 32:
@@ -837,14 +896,12 @@ async def db_lookup_aadhar_records(aadhar: str, x_api_key: str | None = Header(d
         fs = _s3fs_filesystem()
         results, errors, stats_all = [], [], {}
 
-        # SQLite parallel
         sql_rows, sql_errors, sql_stats = _run_sqlite_workers(client, _worker_id, target)
         sql_rows = _strict_aadhar_filter(sql_rows, target)
         results.extend(sql_rows)
         errors.extend(sql_errors)
         stats_all.update(sql_stats)
 
-        # Parquet parallel
         def _parquet_worker(ds_name, ds_cfg):
             try:
                 rows, stats, errs = _lookup_in_parquet_dataset(fs, ds_name, ds_cfg, target)
