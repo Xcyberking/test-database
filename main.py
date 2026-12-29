@@ -24,7 +24,7 @@ logging.basicConfig(level=logging.INFO)
 app = FastAPI(
     title="AllIndiaDB Aadhar/ID API",
     description="Fast Aadhar/ID lookup — SQLite + Parquet, all matching rows, all parts, no alt chain.",
-    version="6.0.0",
+    version="6.1.0",
 )
 
 # ─── CONFIG ───
@@ -278,25 +278,35 @@ def _remote_schema_objects(client, object_key: str):
 
 
 def _remote_key_compare(value, target: str) -> int:
+    """Compare index key with target — string/number dono handle."""
     if isinstance(value, str):
         return (value > target) - (value < target)
-    if isinstance(value, int) and target.isdigit():
-        n = int(target)
-        return (value > n) - (value < n)
-    return 1
+    if isinstance(value, int):
+        if target.isdigit():
+            n = int(target)
+            return (value > n) - (value < n)
+        # target non-digit, int key — string compare
+        s = str(value)
+        return (s > target) - (s < target)
+    if isinstance(value, float):
+        try:
+            return (value > float(target)) - (value < float(target))
+        except Exception:
+            return 1
+    # unknown type — string fallback
+    s = str(value)
+    return (s > target) - (s < target)
 
 
 def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, target: str,
                                     max_pages: int = INDEX_MAX_PAGES, stats: dict | None = None):
-    """Index B-tree walk with range pruning + parallel page prefetch."""
+    """Index B-tree walk — rowid last column me, key pehle column me."""
     results = []
     pages_walked = 0
     visited = set()
-    # stack entries: (page_number, lo, hi)
     stack = [(root_page, None, None)]
 
     while stack and pages_walked < max_pages:
-        # current stack se batch nikaalo aur parallel prefetch
         batch = []
         while stack and len(batch) < LOOKUP_WORKERS and pages_walked + len(batch) < max_pages:
             item = stack.pop()
@@ -331,8 +341,12 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
                         continue
                     if hi is not None and _remote_key_compare(key, hi) > 0:
                         continue
-                    if _remote_key_compare(key, target) == 0 and isinstance(values[-1], int):
-                        results.append(values[-1])
+                    if _remote_key_compare(key, target) == 0:
+                        # index entry: [key..., rowid] — last value rowid
+                        for v in reversed(values):
+                            if isinstance(v, int):
+                                results.append(v)
+                                break
                 continue
             if page_type != 0x02:
                 continue
@@ -353,7 +367,6 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
             for i, (child, sep_key) in enumerate(children):
                 child_lo = lo if i == 0 else children[i - 1][1]
                 child_hi = hi if sep_key is None else sep_key
-                # range pruning: agar target child range ke bahar hai to skip
                 if child_lo is not None and _remote_key_compare(target, child_lo) <= 0 and i > 0:
                     continue
                 if child_hi is not None and _remote_key_compare(target, child_hi) > 0:
@@ -550,7 +563,6 @@ def _db_context(client, db_name: str, db_config: dict):
     table_name = db_config["table"]
     table_obj = next((o for o in objects if o["type"] == "table" and o["name"] == table_name), None)
     if not table_obj:
-        # fallback: pehla table jo mile
         table_obj = next((o for o in objects if o["type"] == "table"), None)
     if not table_obj or not isinstance(table_obj.get("root_page"), int) or table_obj["root_page"] < 2:
         raise ValueError(f"{db_name}: table '{table_name}' not found")
@@ -562,12 +574,19 @@ def _db_context(client, db_name: str, db_config: dict):
             idx = _find_index_for_column(objects, actual_table, c)
             if idx and isinstance(idx.get("root_page"), int) and idx["root_page"] >= 2:
                 id_indexes.append((c, int(idx["root_page"])))
-    # agar koi id index nahi mila to saare indexes try karo
     if not id_indexes:
         for obj in objects:
             if obj["type"] == "index" and obj.get("table_name") == actual_table:
                 if isinstance(obj.get("root_page"), int) and obj["root_page"] >= 2:
                     id_indexes.append((obj.get("name", "idx"), int(obj["root_page"])))
+    # table columns me id column ka type bhi note karo
+    id_column_types = {}
+    table_sql = table_obj.get("sql") or ""
+    for c in column_names:
+        if c.lower() in ID_COLUMN_CANDIDATES:
+            m = re.search(r'\b' + re.escape(c) + r'\b\s+([A-Za-z]+)', table_sql, flags=re.IGNORECASE)
+            if m:
+                id_column_types[c] = m.group(1).upper()
     return {
         "object_key": object_key, "objects": objects,
         "table_obj": table_obj,
@@ -575,6 +594,7 @@ def _db_context(client, db_name: str, db_config: dict):
         "table_root": int(table_obj["root_page"]),
         "column_names": column_names,
         "id_indexes": id_indexes,
+        "id_column_types": id_column_types,
         "db_name": db_name,
     }
 
@@ -597,14 +617,13 @@ def _lookup_by_id_in_db_ctx(client, ctx: dict, target: str, stats: dict):
             logger.debug(f"index walk failed {object_key} root={idx_root}: {e}")
             return [], 0
 
-    # saare id indexes parallel walk
     if ctx["id_indexes"]:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(ctx["id_indexes"])) as ex:
             for (col, _), (rids, walked) in zip(ctx["id_indexes"], ex.map(lambda t: _walk_idx(t[1]), ctx["id_indexes"])):
                 rowid_set.update(rids)
                 idx_stats.append({"index": col, "rowids": len(rids), "pages": walked})
 
-    # primary key fallback (integer primary key = rowid)
+    # primary key fallback
     table_sql = (table_obj.get("sql") or "").lower()
     for c in column_names:
         if c.lower() in ID_COLUMN_CANDIDATES and re.search(
@@ -670,12 +689,17 @@ def _s3fs_filesystem():
     with _S3FS_LOCK:
         if _S3FS_INSTANCE is None:
             import s3fs
+            # NOTE: config sirf config_kwargs me, client_kwargs me nahi —
+            # warna aiobotocore "multiple values for keyword argument 'config'" deta hai
             _S3FS_INSTANCE = s3fs.S3FileSystem(
                 key=ACCESS_KEY,
                 secret=SECRET_KEY,
-                client_kwargs={"endpoint_url": ENDPOINT_URL, "region_name": "us-east-1",
-                               "config": {"max_pool_connections": LOOKUP_WORKERS * 8}},
-                config_kwargs={"s3": {"addressing_style": "path"}, "retries": {"max_attempts": 2}},
+                client_kwargs={"endpoint_url": ENDPOINT_URL, "region_name": "us-east-1"},
+                config_kwargs={
+                    "s3": {"addressing_style": "path"},
+                    "retries": {"max_attempts": 2, "mode": "standard"},
+                    "max_pool_connections": LOOKUP_WORKERS * 8,
+                },
             )
     return _S3FS_INSTANCE
 
@@ -742,7 +766,7 @@ def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: 
                     return [_strip_excluded(r) for r in table.to_pylist()]
         except Exception as e:
             logger.debug(f"parquet pushdown failed {object_key}: {e}")
-        # fallback: saare columns read karo (full row return ke liye)
+        # fallback: full read + mask
         try:
             table = pf.read()
             mask = None
@@ -822,7 +846,7 @@ def _strict_aadhar_filter(rows: list, target: str) -> list:
 def home():
     return {
         "name": "AllIndiaDB Aadhar/ID API",
-        "version": "6.0.0",
+        "version": "6.1.0",
         "bucket": BUCKET_NAME,
         "endpoints": {
             "health": "/health",
@@ -866,7 +890,6 @@ async def _run_lookup(target: str, strict: bool):
         fs = _s3fs_filesystem()
         results, errors, stats_all = [], [], {}
 
-        # SQLite: dono DBs parallel
         sql_rows, sql_errors, sql_stats = _run_sqlite_workers(client, _worker_id, target)
         if strict:
             sql_rows = _strict_aadhar_filter(sql_rows, target)
@@ -874,7 +897,6 @@ async def _run_lookup(target: str, strict: bool):
         errors.extend(sql_errors)
         stats_all.update(sql_stats)
 
-        # Parquet: saare files parallel, saare datasets
         def _parquet_worker(ds_name, ds_cfg):
             try:
                 rows, stats, errs = _lookup_in_parquet_dataset(fs, ds_name, ds_cfg, target)
