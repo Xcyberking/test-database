@@ -10,7 +10,7 @@ import threading
 import struct
 import asyncio
 import concurrent.futures
-from collections import OrderedDict, defaultdict
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 import boto3
@@ -23,8 +23,8 @@ logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(
     title="AllIndiaDB Aadhar/ID API",
-    description="Fast Aadhar/ID lookup — SQLite + Parquet, all matching rows, no alt chain.",
-    version="5.1.0",
+    description="Fast Aadhar/ID lookup — SQLite + Parquet, all matching rows, all parts, no alt chain.",
+    version="6.0.0",
 )
 
 # ─── CONFIG ───
@@ -71,9 +71,9 @@ PAGE_CACHE_LIMIT = 4096
 DB_CONTEXT_CACHE_TTL = 600
 PARQUET_FOOTER_CACHE_TTL = 600
 PARQUET_FOOTER_CACHE_LIMIT = 128
-INDEX_MAX_PAGES = 64
-TABLE_MAX_PAGES = 32
-MAX_MATCHES = int(os.getenv("MAX_MATCHES", "500"))
+INDEX_MAX_PAGES = 256
+TABLE_MAX_PAGES = 64
+MAX_MATCHES = int(os.getenv("MAX_MATCHES", "2000"))
 
 
 def require_api_key(value: str | None):
@@ -224,11 +224,12 @@ def _remote_sqlite_page(client, object_key: str, page_number: int, stats: dict |
 
 
 def _prefetch_pages(client, object_key: str, page_numbers: list[int], stats: dict | None = None):
-    """Parallel page prefetch — cache miss wale pages ko ek saath fetch karo."""
     need = []
     now = time.monotonic()
     with _REMOTE_PAGE_CACHE_LOCK:
         for p in page_numbers:
+            if p < 1:
+                continue
             key = (object_key, p)
             cached = _REMOTE_PAGE_CACHE.get(key)
             if not cached or now - cached[0] >= PAGE_CACHE_TTL:
@@ -287,19 +288,25 @@ def _remote_key_compare(value, target: str) -> int:
 
 def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, target: str,
                                     max_pages: int = INDEX_MAX_PAGES, stats: dict | None = None):
+    """Index B-tree walk with range pruning + parallel page prefetch."""
     results = []
     pages_walked = 0
     visited = set()
-    to_read = [root_page]
+    # stack entries: (page_number, lo, hi)
+    stack = [(root_page, None, None)]
 
-    # BFS with prefetch — har level ke pages ek saath
-    while to_read and pages_walked < max_pages:
-        batch = [p for p in dict.fromkeys(to_read) if p not in visited][:max_pages - pages_walked]
-        to_read = []
+    while stack and pages_walked < max_pages:
+        # current stack se batch nikaalo aur parallel prefetch
+        batch = []
+        while stack and len(batch) < LOOKUP_WORKERS and pages_walked + len(batch) < max_pages:
+            item = stack.pop()
+            if item[0] not in visited:
+                batch.append(item)
         if not batch:
             break
-        _prefetch_pages(client, object_key, batch, stats)
-        for page_number in batch:
+        _prefetch_pages(client, object_key, [b[0] for b in batch], stats)
+
+        for page_number, lo, hi in batch:
             if page_number in visited:
                 continue
             visited.add(page_number)
@@ -320,6 +327,10 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
                     if not values:
                         continue
                     key = values[0]
+                    if lo is not None and _remote_key_compare(key, lo) <= 0:
+                        continue
+                    if hi is not None and _remote_key_compare(key, hi) > 0:
+                        continue
                     if _remote_key_compare(key, target) == 0 and isinstance(values[-1], int):
                         results.append(values[-1])
                 continue
@@ -340,9 +351,15 @@ def _remote_find_index_entry_rowids(client, object_key: str, root_page: int, tar
                 children.append((child, sep_key))
             children.append((right_child, None))
             for i, (child, sep_key) in enumerate(children):
-                if sep_key is not None and _remote_key_compare(target, sep_key) > 0:
+                child_lo = lo if i == 0 else children[i - 1][1]
+                child_hi = hi if sep_key is None else sep_key
+                # range pruning: agar target child range ke bahar hai to skip
+                if child_lo is not None and _remote_key_compare(target, child_lo) <= 0 and i > 0:
                     continue
-                to_read.append(child)
+                if child_hi is not None and _remote_key_compare(target, child_hi) > 0:
+                    continue
+                stack.append((child, child_lo, child_hi))
+
     seen = set()
     unique = []
     for r in results:
@@ -425,7 +442,6 @@ def _remote_read_overflow_record(client, object_key: str, page, pos, payload_siz
 def _remote_table_lookup_rowids_batch(client, object_key: str, root_page: int,
                                       rowids: list[int], max_pages: int = TABLE_MAX_PAGES,
                                       stats: dict | None = None):
-    """Ek hi table root se multiple rowids — shared upper levels, parallel leaf descents."""
     if not rowids:
         return {}
     targets = list(dict.fromkeys(rowids))
@@ -533,18 +549,29 @@ def _db_context(client, db_name: str, db_config: dict):
     objects = _remote_schema_objects(client, object_key)
     table_name = db_config["table"]
     table_obj = next((o for o in objects if o["type"] == "table" and o["name"] == table_name), None)
+    if not table_obj:
+        # fallback: pehla table jo mile
+        table_obj = next((o for o in objects if o["type"] == "table"), None)
     if not table_obj or not isinstance(table_obj.get("root_page"), int) or table_obj["root_page"] < 2:
         raise ValueError(f"{db_name}: table '{table_name}' not found")
+    actual_table = table_obj["name"]
     column_names = _parse_column_names(table_obj.get("sql") or "")
     id_indexes = []
     for c in column_names:
         if c.lower() in ID_COLUMN_CANDIDATES:
-            idx = _find_index_for_column(objects, table_name, c)
+            idx = _find_index_for_column(objects, actual_table, c)
             if idx and isinstance(idx.get("root_page"), int) and idx["root_page"] >= 2:
                 id_indexes.append((c, int(idx["root_page"])))
+    # agar koi id index nahi mila to saare indexes try karo
+    if not id_indexes:
+        for obj in objects:
+            if obj["type"] == "index" and obj.get("table_name") == actual_table:
+                if isinstance(obj.get("root_page"), int) and obj["root_page"] >= 2:
+                    id_indexes.append((obj.get("name", "idx"), int(obj["root_page"])))
     return {
         "object_key": object_key, "objects": objects,
         "table_obj": table_obj,
+        "table_name": actual_table,
         "table_root": int(table_obj["root_page"]),
         "column_names": column_names,
         "id_indexes": id_indexes,
@@ -560,33 +587,39 @@ def _lookup_by_id_in_db_ctx(client, ctx: dict, target: str, stats: dict):
     source_meta = {"source_db": ctx["db_name"], "source_type": "sqlite"}
     rows = []
     rowid_set = set()
+    idx_stats = []
 
-    # har id index se rowids collect karo (parallel)
     def _walk_idx(idx_root):
         try:
-            rids, _ = _remote_find_index_entry_rowids(client, object_key, idx_root, target, stats=stats)
-            return rids
-        except Exception:
-            return []
+            rids, walked = _remote_find_index_entry_rowids(client, object_key, idx_root, target, stats=stats)
+            return rids, walked
+        except Exception as e:
+            logger.debug(f"index walk failed {object_key} root={idx_root}: {e}")
+            return [], 0
 
+    # saare id indexes parallel walk
     if ctx["id_indexes"]:
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(ctx["id_indexes"])) as ex:
-            for rids in ex.map(lambda t: _walk_idx(t[1]), ctx["id_indexes"]):
+            for (col, _), (rids, walked) in zip(ctx["id_indexes"], ex.map(lambda t: _walk_idx(t[1]), ctx["id_indexes"])):
                 rowid_set.update(rids)
+                idx_stats.append({"index": col, "rowids": len(rids), "pages": walked})
 
-    # primary key fallback
+    # primary key fallback (integer primary key = rowid)
     table_sql = (table_obj.get("sql") or "").lower()
     for c in column_names:
         if c.lower() in ID_COLUMN_CANDIDATES and re.search(
                 r'\b' + re.escape(c.lower()) + r'\b\s+integer\s+primary\s+key', table_sql) and target.isdigit():
             rowid_set.add(int(target))
 
+    stats["index_stats"] = idx_stats
+    stats["rowids_found"] = len(rowid_set)
     if not rowid_set:
         return rows
 
     rowids = list(rowid_set)[:MAX_MATCHES]
     _prefetch_pages(client, object_key, [table_root], stats)
     recs = _remote_table_lookup_rowids_batch(client, object_key, table_root, rowids, stats=stats)
+    stats["rows_fetched"] = len(recs)
     for rid, record in recs.items():
         row = {name: (record[i] if i < len(record) else None)
                for i, name in enumerate(column_names)} if column_names else {}
@@ -685,10 +718,9 @@ def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: 
         return []
     path = f"{BUCKET_NAME}/{object_key}"
 
-    # target ko har matched column ke type me cast karo — pushdown tabhi kaam karta hai
     with fs.open(path, "rb") as f:
         pf = pq.ParquetFile(f)
-        # row-group stats se prune — sirf relevant row groups read
+        # pushdown with proper type cast
         try:
             filters = []
             for col in matched:
@@ -710,9 +742,9 @@ def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: 
                     return [_strip_excluded(r) for r in table.to_pylist()]
         except Exception as e:
             logger.debug(f"parquet pushdown failed {object_key}: {e}")
-        # fallback — sirf matched columns read karo, mask
+        # fallback: saare columns read karo (full row return ke liye)
         try:
-            table = pf.read(columns=matched)
+            table = pf.read()
             mask = None
             for col in matched:
                 try:
@@ -733,7 +765,8 @@ def _search_parquet_file_fast(fs, object_key: str, target: str, search_columns: 
 
 def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, target: str):
     keys = dataset_config["keys"]
-    stats = {"files_read": 0, "rows_matched": 0, "dataset": dataset_name, "files_total": len(keys)}
+    stats = {"files_read": 0, "rows_matched": 0, "dataset": dataset_name,
+             "files_total": len(keys), "per_file": {}}
     rows = []
     errors = []
 
@@ -750,8 +783,10 @@ def _lookup_in_parquet_dataset(fs, dataset_name: str, dataset_config: dict, targ
             key, matched, err = fut.result()
             if err:
                 errors.append(err)
+                stats["per_file"][key] = {"error": err["error"], "rows": 0}
                 continue
             stats["files_read"] += 1
+            stats["per_file"][key] = {"rows": len(matched)}
             for r in matched:
                 r["source_file"] = key
                 r["source_dataset"] = dataset_name
@@ -787,13 +822,13 @@ def _strict_aadhar_filter(rows: list, target: str) -> list:
 def home():
     return {
         "name": "AllIndiaDB Aadhar/ID API",
-        "version": "5.1.0",
+        "version": "6.0.0",
         "bucket": BUCKET_NAME,
         "endpoints": {
             "health": "/health",
             "status": "/db/status",
-            "lookup_id": "/db/lookup-id?id=123456789012",
-            "lookup_aadhar": "/db/lookup-aadhar-records?aadhar=123456789012",
+            "lookup_id": "/db/lookup-id?id=123456789012  (all matching rows, all parts)",
+            "lookup_aadhar": "/db/lookup-aadhar-records?aadhar=123456789012  (strict aadhar, all parts)",
         },
         "auth": "X-API-Key header required",
     }
@@ -823,12 +858,7 @@ def db_status(x_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=502, detail="Could not reach bucket")
 
 
-@app.get("/db/lookup-id")
-async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
-    require_api_key(x_api_key)
-    target = re.sub(r"\s+", "", id.strip())
-    if not target or len(target) > 32:
-        raise HTTPException(status_code=400, detail="Enter a valid ID up to 32 characters")
+async def _run_lookup(target: str, strict: bool):
     started = time.perf_counter()
 
     def _sync():
@@ -836,35 +866,42 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
         fs = _s3fs_filesystem()
         results, errors, stats_all = [], [], {}
 
+        # SQLite: dono DBs parallel
         sql_rows, sql_errors, sql_stats = _run_sqlite_workers(client, _worker_id, target)
+        if strict:
+            sql_rows = _strict_aadhar_filter(sql_rows, target)
         results.extend(sql_rows)
         errors.extend(sql_errors)
         stats_all.update(sql_stats)
 
+        # Parquet: saare files parallel, saare datasets
         def _parquet_worker(ds_name, ds_cfg):
             try:
                 rows, stats, errs = _lookup_in_parquet_dataset(fs, ds_name, ds_cfg, target)
+                if strict:
+                    rows = _strict_aadhar_filter(rows, target)
                 return rows, stats, errs
             except Exception as exc:
                 return [], {}, [{"error": str(exc)}]
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            if "idx_aadhar" in PARQUET_DATASETS:
-                fut = pool.submit(_parquet_worker, "idx_aadhar", PARQUET_DATASETS["idx_aadhar"])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(PARQUET_DATASETS))) as pool:
+            futs = {pool.submit(_parquet_worker, name, cfg): name for name, cfg in PARQUET_DATASETS.items()}
+            for fut in concurrent.futures.as_completed(futs):
+                ds_name = futs[fut]
                 try:
                     rows, stats, errs = fut.result()
                     results.extend(rows)
-                    stats_all["parquet:idx_aadhar"] = stats
+                    stats_all[f"parquet:{ds_name}"] = stats
                     if errs:
-                        errors.extend([{"source": "parquet:idx_aadhar", "type": "parquet", **e} for e in errs])
+                        errors.extend([{"source": f"parquet:{ds_name}", "type": "parquet", **e} for e in errs])
                 except Exception as exc:
-                    errors.append({"source": "parquet:idx_aadhar", "type": "parquet", "error": str(exc)})
+                    errors.append({"source": f"parquet:{ds_name}", "type": "parquet", "error": str(exc)})
         return results, errors, stats_all
 
     try:
         rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync)
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"ID lookup failed: {exc}")
+        raise HTTPException(status_code=502, detail=f"Lookup failed: {exc}")
 
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
     by_source = {}
@@ -874,13 +911,22 @@ async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
     return {
         "status": "success" if rows else "not_found",
         "success": bool(rows),
-        "message": "Records found (SQLite + Parquet id)" if rows else "No records found",
-        "mode": "id_unified",
+        "message": ("Records matched strictly" if strict else "Records found") if rows else "No records found",
+        "mode": "aadhar_strict" if strict else "id_unified",
         "count": len(rows), "search_value": target,
         "sources": {s: len(r) for s, r in by_source.items()},
         "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
         "data": rows,
     }
+
+
+@app.get("/db/lookup-id")
+async def db_lookup_id(id: str, x_api_key: str | None = Header(default=None)):
+    require_api_key(x_api_key)
+    target = re.sub(r"\s+", "", id.strip())
+    if not target or len(target) > 32:
+        raise HTTPException(status_code=400, detail="Enter a valid ID up to 32 characters")
+    return await _run_lookup(target, strict=False)
 
 
 @app.get("/db/lookup-aadhar-records")
@@ -889,61 +935,7 @@ async def db_lookup_aadhar_records(aadhar: str, x_api_key: str | None = Header(d
     target = re.sub(r"\s+", "", aadhar.strip())
     if not target or len(target) > 32:
         raise HTTPException(status_code=400, detail="Enter a valid Aadhar/ID up to 32 characters")
-    started = time.perf_counter()
-
-    def _sync():
-        client = s3_client()
-        fs = _s3fs_filesystem()
-        results, errors, stats_all = [], [], {}
-
-        sql_rows, sql_errors, sql_stats = _run_sqlite_workers(client, _worker_id, target)
-        sql_rows = _strict_aadhar_filter(sql_rows, target)
-        results.extend(sql_rows)
-        errors.extend(sql_errors)
-        stats_all.update(sql_stats)
-
-        def _parquet_worker(ds_name, ds_cfg):
-            try:
-                rows, stats, errs = _lookup_in_parquet_dataset(fs, ds_name, ds_cfg, target)
-                rows = _strict_aadhar_filter(rows, target)
-                return rows, stats, errs
-            except Exception as exc:
-                return [], {}, [{"error": str(exc)}]
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-            if "idx_aadhar" in PARQUET_DATASETS:
-                fut = pool.submit(_parquet_worker, "idx_aadhar", PARQUET_DATASETS["idx_aadhar"])
-                try:
-                    rows, stats, errs = fut.result()
-                    results.extend(rows)
-                    stats_all["parquet:idx_aadhar"] = stats
-                    if errs:
-                        errors.extend([{"source": "parquet:idx_aadhar", "type": "parquet", **e} for e in errs])
-                except Exception as exc:
-                    errors.append({"source": "parquet:idx_aadhar", "type": "parquet", "error": str(exc)})
-        return results, errors, stats_all
-
-    try:
-        rows, errors, stats_all = await asyncio.get_event_loop().run_in_executor(None, _sync)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Aadhar records lookup failed: {exc}")
-
-    elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    by_source = {}
-    for row in rows:
-        src = row.get("source_db") or row.get("source_dataset") or row.get("source_file") or "unknown"
-        by_source.setdefault(src, []).append(row)
-    return {
-        "status": "success" if rows else "not_found",
-        "success": bool(rows),
-        "message": "Records matched strictly for this Aadhar/ID" if rows else "No records found",
-        "mode": "aadhar_strict",
-        "count": len(rows), "search_value": target,
-        "matched_by": "aadhar",
-        "sources": {s: len(r) for s, r in by_source.items()},
-        "errors": errors, "stats": stats_all, "latency_ms": elapsed_ms,
-        "data": rows,
-    }
+    return await _run_lookup(target, strict=True)
 
 
 if __name__ == "__main__":
